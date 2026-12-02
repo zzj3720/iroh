@@ -493,6 +493,9 @@ impl RemoteStateActor {
             RemoteStateMessage::RelayConnected(url) => {
                 self.handle_relay_connected(url);
             }
+            RemoteStateMessage::PingRelayPaths(url) => {
+                self.handle_ping_relay_paths(&url);
+            }
             #[cfg(test)]
             RemoteStateMessage::RelayLossStats(conn_stable_id, url, tx) => {
                 let stats = self.connections.get(&ConnId(conn_stable_id)).map(|conn_state| {
@@ -839,6 +842,22 @@ impl RemoteStateActor {
                 self.reopen_relay_paths();
             }
             self.trigger_holepunching();
+        }
+    }
+
+    /// ember: pings already-open QUIC paths over `url` once that relay reconnects after [`crate::Endpoint::wake`].
+    fn handle_ping_relay_paths(&mut self, url: &RelayUrl) {
+        for conn in self.connections.values() {
+            if let Some(noq_conn) = conn.handle.upgrade() {
+                for (path_id, addr) in &conn.paths {
+                    if matches!(addr.remote(), transports::Addr::Relay(u, _) if u == *url)
+                        && let Some(path) = noq_conn.path(*path_id)
+                        && let Err(err) = path.ping()
+                    {
+                        warn!(%err, %path_id, ?addr, "failed to ping relay path after wake");
+                    }
+                }
+            }
         }
     }
 
@@ -2137,6 +2156,9 @@ pub(crate) enum RemoteStateMessage {
     /// ember: an inserted local relay connected (`Endpoint::insert_relay`): reopen missing paths.
     #[debug("RelayConnected({_0})")]
     RelayConnected(RelayUrl),
+    /// ember: a relay reconnected after `Endpoint::wake`: ping already-open paths over it.
+    #[debug("PingRelayPaths({_0})")]
+    PingRelayPaths(RelayUrl),
     /// ember: returns `(opening_for_relay, lost_for_relay, relay_lost_total)` for a connection on this remote (tests).
     #[cfg(test)]
     #[debug("RelayLossStats({_0}, {_1})")]

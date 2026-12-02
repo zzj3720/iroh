@@ -1164,6 +1164,7 @@ impl EndpointInner {
             direct_addr_done_rx,
             call_notify_quic_network_change: None,
             reopen_on_connect: Default::default(),
+            wake_ping_pending: Default::default(),
         };
         // Initialize addresses
         #[cfg(not(wasm_browser))]
@@ -1426,6 +1427,19 @@ impl EndpointInner {
             .ok();
     }
 
+    /// ember: wakes the endpoint after process suspension / foreground transition (`Endpoint::wake`).
+    pub(crate) async fn wake(&self, reconnect_relays: bool) {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .actor_sender
+            .send(ActorMessage::Wake(reconnect_relays, tx))
+            .await
+            .is_ok()
+        {
+            rx.await.ok();
+        }
+    }
+
     /// ember: asks relays for their UDP way from the next dial of each, and dials each again now when that changed.
     pub(crate) async fn set_relay_udp(&self, on: bool) {
         if self.sock.relay_udp.swap(on, Ordering::Relaxed) != on {
@@ -1601,6 +1615,9 @@ impl EndpointInner {
 #[allow(clippy::enum_variant_names)]
 enum ActorMessage {
     NetworkChange,
+    /// ember: wakes transports, DNS, QUIC paths, and relays directly without netwatch diff suppression.
+    #[debug("Wake({_0})")]
+    Wake(bool, oneshot::Sender<()>),
     #[debug("ResolveRemote(..)")]
     ResolveRemote(
         EndpointAddr,
@@ -1724,6 +1741,15 @@ struct Actor {
     /// once `home_relay_watcher` observes them connected, `RemoteMap` is notified once while ordinary home-relay
     /// reconnects do not trigger path-reopen notifications.
     reopen_on_connect: BTreeSet<RelayUrl>,
+    /// ember: home relays armed by [`EndpointInner::wake`] so that if they reconnect after a wake,
+    /// already-open QUIC paths over them are pinged immediately once `Connected` (without clearing `relay_lost`).
+    wake_ping_pending: BTreeMap<RelayUrl, WakePingState>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum WakePingState {
+    Armed { until: Instant },
+    Reconnecting,
 }
 
 impl Actor {
@@ -1801,6 +1827,30 @@ impl Actor {
                 statuses = home_relay_watcher.updated(), if !home_relay_watcher_closed => {
                     match statuses {
                         Ok(statuses) => {
+                            let now = Instant::now();
+                            let mut wake_ping_urls = Vec::new();
+                            for status in &statuses {
+                                let url = status.url();
+                                if status.is_connected() {
+                                    if matches!(
+                                        self.wake_ping_pending.get(url),
+                                        Some(WakePingState::Reconnecting)
+                                    ) {
+                                        self.wake_ping_pending.remove(url);
+                                        if !self.sock.relay_policies.is_removed(url) {
+                                            wake_ping_urls.push(url.clone());
+                                        }
+                                    }
+                                } else if let Some(state) = self.wake_ping_pending.get_mut(url)
+                                    && matches!(*state, WakePingState::Armed { until } if now <= until)
+                                {
+                                    *state = WakePingState::Reconnecting;
+                                }
+                            }
+                            self.wake_ping_pending.retain(|_, state| {
+                                !matches!(*state, WakePingState::Armed { until } if now > until)
+                            });
+
                             let ready: Vec<RelayUrl> = statuses
                                 .into_iter()
                                 .filter(|s| s.is_connected())
@@ -1812,6 +1862,9 @@ impl Actor {
                                 .collect();
                             for url in ready {
                                 self.remote_map.on_relay_connected(&url).await;
+                            }
+                            for url in wake_ping_urls {
+                                self.remote_map.ping_relay_paths(&url);
                             }
                         }
                         Err(_) => {
@@ -1942,6 +1995,45 @@ impl Actor {
             self.re_stun(UpdateReason::LinkChangeMinor);
         }
 
+        self.schedule_quic_network_change(is_major);
+    }
+
+    /// ember: wakes the endpoint directly after process suspension / foreground transition,
+    /// bypassing `netwatch`'s debounce and interface-diff filter so half-open relay sockets and
+    /// QUIC paths recover immediately even when local interfaces appear unchanged.
+    async fn handle_wake(&mut self, reconnect_relays: bool) {
+        debug!(reconnect_relays, "endpoint wake triggered");
+
+        if let Err(err) = self.transports_network_change.rebind_ip() {
+            warn!("failed to rebind IP transports on wake: {err:?}");
+        }
+
+        let arm_until = Instant::now() + Duration::from_secs(5);
+        for status in self.sock.home_relay_watch.clone().get() {
+            let state = if reconnect_relays || !status.is_connected() {
+                WakePingState::Reconnecting
+            } else {
+                WakePingState::Armed { until: arm_until }
+            };
+            self.wake_ping_pending.insert(status.url().clone(), state);
+        }
+
+        self.transports_network_change
+            .wake_relays(reconnect_relays)
+            .await;
+
+        #[cfg(not(wasm_browser))]
+        self.sock.dns_resolver.reset();
+        self.re_stun(UpdateReason::LinkChangeMajor);
+
+        // Also trigger a netmon refresh in case local interfaces actually changed while suspended;
+        // if interfaces are unchanged, netmon quietly no-ops.
+        self.network_monitor.network_change().await.ok();
+
+        self.schedule_quic_network_change(true);
+    }
+
+    fn schedule_quic_network_change(&mut self, is_major: bool) {
         if self.has_usable_network() {
             // This is considered a usable network change, propagate it to the QUIC stack
             // right away.
@@ -2046,6 +2138,10 @@ impl Actor {
             ActorMessage::NetworkChange => {
                 self.network_monitor.network_change().await.ok();
             }
+            ActorMessage::Wake(reconnect_relays, done) => {
+                self.handle_wake(reconnect_relays).await;
+                done.send(()).ok();
+            }
             ActorMessage::ReconnectRelays => {
                 self.transports_network_change.reconnect_relays();
             }
@@ -2069,6 +2165,7 @@ impl Actor {
                 let prev = self.sock.relay_map.remove(&url);
                 self.sock.relay_policies.set_removed(&url, true);
                 self.reopen_on_connect.remove(&url);
+                self.wake_ping_pending.remove(&url);
                 self.transports_network_change.remove_relay(url.clone()).await;
                 self.remote_map.on_relay_removed(&url).await;
                 self.handle_relay_map_change();

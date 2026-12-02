@@ -70,6 +70,13 @@ const RELAY_INACTIVE_CLEANUP_TIME: Duration = Duration::from_secs(60);
 /// chance of recovering.
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 
+/// ember: bounds for the health-check ping sent on [`crate::Endpoint::wake`] with
+/// `reconnect_relays = false`. Keeps healthy links alive across mobile wake jitter while
+/// failing dead half-open sockets well below the 5 s default `PING_TIMEOUT`.
+const WAKE_PING_MIN_TIMEOUT: Duration = Duration::from_millis(250);
+const WAKE_PING_MAX_TIMEOUT: Duration = Duration::from_millis(1500);
+const WAKE_PING_UNMEASURED_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Number of datagrams which can be sent to the relay server in one batch.
 ///
 /// This means while this batch is sending to the server no other relay protocol frames can
@@ -194,6 +201,15 @@ struct ActiveRelayActor {
     inactive_timeout: Pin<Box<time::Sleep>>,
     /// Token indicating the [`ActiveRelayActor`] should stop.
     stop_token: CancellationToken,
+    /// ember: out-of-band wake signal so a blocked `run_sending` can immediately break on
+    /// `wake(true)` or tighten its send timeout on `wake(false)` instead of stalling for
+    /// `PING_INTERVAL` (15 s).
+    wake_signal: watch::Receiver<(u64, bool)>,
+    /// ember: highest wake generation already handled by this actor, preventing duplicate work
+    /// when both `wake_signal` and `ActiveRelayMessage::Wake` observe the same wake.
+    last_wake_gen: u64,
+    /// ember: completed once `wake(true)` has dropped the previous socket and entered dialing.
+    pending_wake_ack: Option<oneshot::Sender<()>>,
     metrics: Arc<SocketMetrics>,
     my_relay: HomeRelayWatch,
 }
@@ -209,6 +225,13 @@ enum ActiveRelayMessage {
     /// connection uses a local socket with an IP address not in this list the server will
     /// always re-connect.
     CheckConnection { local_ips: Vec<IpAddr> },
+    /// ember: wake after process suspension / foreground transition (`Endpoint::wake`).
+    Wake {
+        wake_gen: u64,
+        reconnect: bool,
+        local_ips: Vec<IpAddr>,
+        ack: Option<oneshot::Sender<()>>,
+    },
     /// Sets this relay as the home relay, or not.
     SetHomeRelay(bool),
     /// Recent round trips to this relay over each of its possible entrances.
@@ -324,6 +347,14 @@ struct EntryProbeRound {
     delay_tx: oneshot::Sender<Duration>,
 }
 
+/// ember: outcome of [`ActiveRelayActor::sleep_backoff`].
+#[derive(Debug, PartialEq, Eq)]
+enum BackoffOutcome {
+    Stop,
+    Elapsed,
+    Wake,
+}
+
 impl ActiveRelayActor {
     fn new(opts: ActiveRelayActorOptions) -> Self {
         let ActiveRelayActorOptions {
@@ -341,6 +372,7 @@ impl ActiveRelayActor {
         let udp = connection_opts.udp.clone();
         let relay_client_builder = Self::create_relay_builder(url.clone(), connection_opts.clone());
         let (probe_now_tx, _probe_now_rx) = watch::channel(0u64);
+        let (_wake_tx, wake_signal) = watch::channel((0u64, false));
         let inactive_deadline = Instant::now() + RELAY_INACTIVE_CLEANUP_TIME;
         ActiveRelayActor {
             endpoints_present,
@@ -367,9 +399,25 @@ impl ActiveRelayActor {
             inactive_deadline,
             inactive_timeout: Box::pin(time::sleep_until(inactive_deadline)),
             stop_token,
+            wake_signal,
+            last_wake_gen: 0,
+            pending_wake_ack: None,
             metrics,
             my_relay,
         }
+    }
+
+    fn set_wake_signal(&mut self, wake_signal: watch::Receiver<(u64, bool)>) {
+        self.wake_signal = wake_signal;
+    }
+
+    fn take_wake_gen(&mut self, wake_gen: u64) -> bool {
+        if wake_gen <= self.last_wake_gen {
+            return false;
+        }
+        self.last_wake_gen = wake_gen;
+        let _ = self.wake_signal.borrow_and_update();
+        true
     }
 
     fn create_relay_builder(
@@ -631,13 +679,23 @@ impl ActiveRelayActor {
         while let Err(err) = self.run_once().await {
             warn!("{err:#}");
             let was_established = matches!(err, RelayConnectionError::Established { .. });
+            let is_reconnect = matches!(
+                &err,
+                RelayConnectionError::Established { source, .. }
+                    | RelayConnectionError::Handshake { source, .. }
+                    if matches!(source, RunError::Reconnect { .. })
+            );
             let last_error = Some(Arc::new(AnyError::from(err)));
             self.my_relay
                 .set_status(&self.url, RelayConnectionState::Disconnected { last_error });
             // A dead entrance should not hold the connection until the next periodic measurement. Try an entrance
             // that answered the last measurement and start a fresh comparison in case the network has changed.
+            // On an intentional reconnect (`wake(true)` / `set_relay_udp`), keep the current entrance unless it
+            // was removed from `entries`.
             let alternate = if self.access != self.url && !self.entries.contains(&self.access) {
                 Some(self.url.clone())
+            } else if is_reconnect {
+                None
             } else {
                 self.last_samples
                     .iter()
@@ -651,7 +709,7 @@ impl ActiveRelayActor {
                 self.set_access(access);
             }
             self.trigger_probe_now();
-            if !was_established {
+            if !was_established && !is_reconnect {
                 // If dialing failed, or if the relay connection failed before we received a pong,
                 // we wait an exponentially increasing time until we attempt to reconnect again.
                 let Some(delay) = backoff.next() else {
@@ -659,12 +717,17 @@ impl ActiveRelayActor {
                     break;
                 };
                 debug!("retry in {delay:?}");
-                if !self.sleep_backoff(delay).await {
-                    break;
+                match self.sleep_backoff(delay).await {
+                    BackoffOutcome::Stop => break,
+                    BackoffOutcome::Elapsed => {}
+                    BackoffOutcome::Wake => {
+                        backoff = Self::build_backoff();
+                    }
                 }
             } else {
                 // If the relay connection remained established long enough so that we received a pong
-                // from the relay server, we reset the backoff and attempt to reconnect immediately.
+                // from the relay server (or reconnect was explicitly requested), reset the backoff
+                // and attempt to reconnect immediately.
                 backoff = Self::build_backoff();
             }
         }
@@ -672,9 +735,8 @@ impl ActiveRelayActor {
     }
 
     /// ember: waits `delay` before dialing again, while still taking its inbox and stopping when told. Upstream slept
-    /// through it (up to 16 s): it neither stopped nor took a message meanwhile. Returns `false` if the actor is to
-    /// exit.
-    async fn sleep_backoff(&mut self, delay: Duration) -> bool {
+    /// through it (up to 16 s): it neither stopped nor took a message meanwhile.
+    async fn sleep_backoff(&mut self, delay: Duration) -> BackoffOutcome {
         let mut send_datagram_flush = time::interval(UNDELIVERABLE_DATAGRAM_TIMEOUT);
         send_datagram_flush.set_missed_tick_behavior(MissedTickBehavior::Delay);
         send_datagram_flush.reset();
@@ -685,18 +747,18 @@ impl ActiveRelayActor {
                 biased;
                 _ = self.stop_token.cancelled() => {
                     debug!("Shutdown.");
-                    return false;
+                    return BackoffOutcome::Stop;
                 }
                 _ = &mut self.inactive_timeout, if !self.is_home_relay => {
                     if !self.flush_undeliverable_datagrams(false) {
                         debug!(?RELAY_INACTIVE_CLEANUP_TIME, "Inactive while backing off, exiting.");
-                        return false;
+                        return BackoffOutcome::Stop;
                     }
                 }
                 msg = self.inbox.recv() => {
                     let Some(msg) = msg else {
                         debug!("Inbox closed, shutdown.");
-                        return false;
+                        return BackoffOutcome::Stop;
                     };
                     // As `run_dialing` takes them; the next dial uses the entrance chosen.
                     match msg {
@@ -717,7 +779,16 @@ impl ActiveRelayActor {
                             // ember: major network change triggers an immediate entrance probe and resets backoff.
                             self.trigger_probe_now();
                         }
-                        ActiveRelayMessage::Reconnect => {}
+                        ActiveRelayMessage::Wake { wake_gen, ack, .. } => {
+                            if self.take_wake_gen(wake_gen) {
+                                self.trigger_probe_now();
+                            }
+                            self.pending_wake_ack = ack;
+                            return BackoffOutcome::Wake;
+                        }
+                        ActiveRelayMessage::Reconnect => {
+                            return BackoffOutcome::Wake;
+                        }
                         #[cfg(test)]
                         ActiveRelayMessage::GetLocalAddr(sender) => {
                             sender.send(None).ok();
@@ -731,7 +802,7 @@ impl ActiveRelayActor {
                 _ = send_datagram_flush.tick() => {
                     self.flush_undeliverable_datagrams(true);
                 }
-                _ = &mut sleep => return true,
+                _ = &mut sleep => return BackoffOutcome::Elapsed,
             }
         }
     }
@@ -843,6 +914,11 @@ impl ActiveRelayActor {
 
         let dialing_fut = self.dial_relay();
         tokio::pin!(dialing_fut);
+        // ember: if a wake triggered this dial, signal completion now that any old socket is dropped,
+        // `my_relay` is `Connecting`, and incoming datagrams are being buffered for this dial.
+        if let Some(ack) = self.pending_wake_ack.take() {
+            let _ = ack.send(());
+        }
         loop {
             tokio::select! {
                 biased;
@@ -890,6 +966,15 @@ impl ActiveRelayActor {
                         ActiveRelayMessage::CheckConnection { .. } => {
                             // ember: major network change triggers an immediate entrance probe and resets backoff.
                             self.trigger_probe_now();
+                        }
+                        ActiveRelayMessage::Wake { wake_gen, ack, .. } => {
+                            if self.take_wake_gen(wake_gen) {
+                                self.trigger_probe_now();
+                                dialing_fut.set(self.dial_relay());
+                            }
+                            if let Some(ack) = ack {
+                                let _ = ack.send(());
+                            }
                         }
                         ActiveRelayMessage::Reconnect => {}
                         #[cfg(test)]
@@ -1070,6 +1155,50 @@ impl ActiveRelayActor {
                                 }
                                 Some(_) => break Err(e!(RunError::LocalIpInvalid)),
                                 None => break Err(e!(RunError::LocalAddrMissing)),
+                            }
+                        }
+                        ActiveRelayMessage::Wake {
+                            wake_gen,
+                            reconnect,
+                            local_ips,
+                            ack,
+                        } => {
+                            if !self.take_wake_gen(wake_gen) {
+                                if let Some(ack) = ack {
+                                    let _ = ack.send(());
+                                }
+                                continue;
+                            }
+                            if reconnect {
+                                self.pending_wake_ack = ack;
+                                break Err(e!(RunError::Reconnect));
+                            }
+                            match client_stream.local_addr() {
+                                Some(addr) if local_ips.contains(&addr.ip()) => {
+                                    if let Some(ack) = ack {
+                                        let _ = ack.send(());
+                                    }
+                                    // Cancel any pre-sleep entrance replacement dial and run a
+                                    // bounded health-check ping so dead half-open sockets fail fast.
+                                    replacement.as_mut().set_none();
+                                    replacement_access = None;
+                                    self.trigger_probe_now();
+                                    let data = state.ping_tracker.new_ping_bounded(
+                                        WAKE_PING_MIN_TIMEOUT,
+                                        WAKE_PING_MAX_TIMEOUT,
+                                        WAKE_PING_UNMEASURED_TIMEOUT,
+                                    );
+                                    let fut = client_sink.send(ClientToRelayMsg::Ping(data));
+                                    self.run_sending(fut, &mut state, &mut client_stream).await?;
+                                }
+                                Some(_) => {
+                                    self.pending_wake_ack = ack;
+                                    break Err(e!(RunError::LocalIpInvalid));
+                                }
+                                None => {
+                                    self.pending_wake_ack = ack;
+                                    break Err(e!(RunError::LocalAddrMissing));
+                                }
                             }
                         }
                         #[cfg(test)]
@@ -1272,13 +1401,33 @@ impl ActiveRelayActor {
         // we use the same time as for our ping interval
         let send_timeout = PING_INTERVAL;
 
-        let mut timeout = pin!(time::sleep(send_timeout));
+        let mut send_deadline = Instant::now() + send_timeout;
+        let mut timeout = pin!(time::sleep_until(send_deadline));
         let mut sending_fut = pin!(sending_fut);
         let res = loop {
             tokio::select! {
                 biased;
                 _ = self.stop_token.cancelled() => {
                     break Ok(());
+                }
+                Ok(()) = self.wake_signal.changed() => {
+                    let (wake_gen, reconnect) = *self.wake_signal.borrow_and_update();
+                    if wake_gen > self.last_wake_gen {
+                        if reconnect {
+                            self.last_wake_gen = wake_gen;
+                            break Err(e!(RunError::Reconnect));
+                        }
+                        let bounded = Instant::now()
+                            + state.ping_tracker.bounded_timeout(
+                                WAKE_PING_MIN_TIMEOUT,
+                                WAKE_PING_MAX_TIMEOUT,
+                                WAKE_PING_UNMEASURED_TIMEOUT,
+                            );
+                        if bounded < send_deadline {
+                            send_deadline = bounded;
+                            timeout.as_mut().reset(send_deadline);
+                        }
+                    }
                 }
                 _ = &mut timeout => {
                     break Err(e!(RunError::SendTimeout));
@@ -1369,6 +1518,13 @@ pub(super) enum RelayActorMessage {
     /// Sent after a major network change to detect broken connections faster
     /// using RTT-based timeouts instead of the default 5s ping timeout.
     CheckConnectionAfterNetworkChange,
+    /// ember: wake all active relay links after process suspension / foreground transition
+    /// (`Endpoint::wake`). When `reconnect` is `true`, replies on `done` once every active relay
+    /// has dropped its previous socket and entered dialing.
+    Wake {
+        reconnect: bool,
+        done: oneshot::Sender<()>,
+    },
     #[cfg(test)]
     HasActiveRelay(RelayUrl, oneshot::Sender<bool>),
 }
@@ -1397,6 +1553,8 @@ pub(super) struct RelayActor {
     /// The tasks for the [`ActiveRelayActor`]s in `active_relays` above.
     active_relay_tasks: JoinSet<()>,
     entry_overrides: Option<BTreeMap<RelayUrl, Vec<RelayUrl>>>,
+    /// ember: monotonically increasing wake generation for [`RelayActorMessage::Wake`].
+    wake_gen: u64,
     cancel_token: CancellationToken,
 }
 
@@ -1587,6 +1745,7 @@ impl RelayActor {
             active_relays: Default::default(),
             active_relay_tasks: JoinSet::new(),
             entry_overrides: None,
+            wake_gen: 0,
             cancel_token,
         }
     }
@@ -1689,6 +1848,10 @@ impl RelayActor {
             }
             RelayActorMessage::CheckConnectionAfterNetworkChange => {
                 self.check_connection_after_network_change().await;
+            }
+            RelayActorMessage::Wake { reconnect, done } => {
+                self.wake_active_relays(reconnect).await;
+                done.send(()).ok();
             }
             RelayActorMessage::RemoveRelay(url, done) => {
                 self.remove_relay(url).await;
@@ -1988,6 +2151,8 @@ impl RelayActor {
             my_relay: self.config.my_relay.clone(),
         };
         let mut actor = ActiveRelayActor::new(opts);
+        let (wake_tx, wake_rx) = watch::channel((0u64, false));
+        actor.set_wake_signal(wake_rx);
         actor.start_entry_probes(inbox_tx.clone());
         self.active_relay_tasks.spawn(
             async move {
@@ -1998,6 +2163,7 @@ impl RelayActor {
         let handle = ActiveRelayHandle {
             stop,
             endpoints_present,
+            wake_signal: wake_tx,
             inbox_addr: inbox_tx,
             datagrams_send_queue: send_datagram_tx,
         };
@@ -2008,6 +2174,59 @@ impl RelayActor {
     /// Triggers an immediate health check on all relay connections after a network change.
     async fn check_connection_after_network_change(&mut self) {
         self.send_check_connection().await;
+    }
+
+    /// ember: wakes all active relay actors after process suspension / foreground transition.
+    async fn wake_active_relays(&mut self, reconnect: bool) {
+        self.reap_active_relays();
+        self.wake_gen = self.wake_gen.wrapping_add(1);
+        let wake_gen = self.wake_gen;
+
+        #[cfg(not(wasm_browser))]
+        let local_ips: Vec<_> = if reconnect {
+            Vec::new()
+        } else {
+            let ifs = interfaces::State::new().await;
+            ifs.interfaces
+                .values()
+                .flat_map(|netif| netif.addrs())
+                .map(|ipnet| ipnet.addr())
+                .collect()
+        };
+        #[cfg(wasm_browser)]
+        let local_ips = Vec::new();
+
+        // Interrupt any actor blocked in `run_sending` first (non-blocking).
+        for handle in self.active_relays.values() {
+            handle.wake_signal.send_replace((wake_gen, reconnect));
+        }
+
+        let send_futs = self.active_relays.values().map(|handle| {
+            let local_ips = local_ips.clone();
+            async move {
+                let (ack, rx) = if reconnect {
+                    let (tx, rx) = oneshot::channel();
+                    (Some(tx), Some(rx))
+                } else {
+                    (None, None)
+                };
+                if handle
+                    .inbox_addr
+                    .send(ActiveRelayMessage::Wake {
+                        wake_gen,
+                        reconnect,
+                        local_ips,
+                        ack,
+                    })
+                    .await
+                    .is_ok()
+                    && let Some(rx) = rx
+                {
+                    rx.await.ok();
+                }
+            }
+        });
+        n0_future::join_all(send_futs).await;
     }
 
     /// Closes the relay connections not originating from a local IP address.
@@ -2098,6 +2317,8 @@ struct ActiveRelayHandle {
     stop: CancellationToken,
     /// ember: the endpoints its connection reaches (`EndpointsPresent`).
     endpoints_present: EndpointsPresent,
+    /// ember: out-of-band wake signal interrupting `ActiveRelayActor::run_sending`.
+    wake_signal: watch::Sender<(u64, bool)>,
     inbox_addr: mpsc::Sender<ActiveRelayMessage>,
     datagrams_send_queue: mpsc::Sender<RelaySendItem>,
 }
@@ -2128,7 +2349,7 @@ mod tests {
     use n0_error::{AnyError as Error, Result, StackResultExt, StdResultExt};
     use n0_tracing_test::traced_test;
     use n0_watcher::Watcher;
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::{mpsc, oneshot, watch};
     use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
     use tracing::{Instrument, info, info_span};
 
@@ -2938,9 +3159,11 @@ mod tests {
     ) {
         let (inbox_addr, inbox_rx) = mpsc::channel(8);
         let (datagrams_send_queue, send_rx) = mpsc::channel(8);
+        let (wake_signal, _wake_rx) = watch::channel((0u64, false));
         let handle = ActiveRelayHandle {
             stop: CancellationToken::new(),
             endpoints_present: Default::default(),
+            wake_signal,
             inbox_addr,
             datagrams_send_queue,
         };
@@ -3050,7 +3273,7 @@ mod tests {
             .await
             .expect("did not stop within 200 ms while backing off")
             .expect("task");
-        assert!(!go_on, "stopped, the actor must exit");
+        assert_eq!(go_on, super::BackoffOutcome::Stop, "stopped, the actor must exit");
         assert!(actor.is_home_relay, "SetHomeRelay taken while backing off");
     }
 
@@ -4285,6 +4508,501 @@ mod tests {
             accepted_at_exit,
             "blackhole relay must perform zero dials across 105s after exit"
         );
+
+        cancel.cancel();
+        Ok(())
+    }
+
+    /// ember: `ActiveRelayMessage::Wake` breaks out of a multi-second `sleep_backoff` immediately
+    /// and resets backoff instead of sleeping up to 16 s.
+    #[tokio::test]
+    async fn wake_breaks_backoff_immediately() -> Result {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let (_relay_map, real_url, _server) = test_utils::run_relay_server().await?;
+        let upstream = format!(
+            "{}:{}",
+            real_url.host_str().expect("host"),
+            real_url.port().expect("port")
+        );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .std_context("bind switchable proxy")?;
+        let proxy_url: RelayUrl = format!(
+            "https://127.0.0.1:{}",
+            listener.local_addr().std_context("local addr")?.port()
+        )
+        .parse()
+        .expect("url");
+        let allow_forward = Arc::new(AtomicBool::new(false));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let _proxy = AbortOnDropHandle::new(tokio::spawn({
+            let allow_forward = allow_forward.clone();
+            let accepted = accepted.clone();
+            let changed = changed.clone();
+            async move {
+                while let Ok((mut down, _)) = listener.accept().await {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    changed.notify_waiters();
+                    if !allow_forward.load(Ordering::SeqCst) {
+                        drop(down);
+                        continue;
+                    }
+                    let Ok(mut up) = tokio::net::TcpStream::connect(&upstream).await else {
+                        continue;
+                    };
+                    tokio::spawn(async move {
+                        let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
+                    });
+                }
+            }
+        }));
+
+        let watch = HomeRelayWatch::default();
+        watch.set(proxy_url.clone(), RelayConnectionState::Connecting);
+        let (inbox_tx, inbox_rx) = mpsc::channel(16);
+        let (_send_tx, send_rx) = mpsc::channel(16);
+        let (recv_tx, _recv_rx) = mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        let _actor = AbortOnDropHandle::new(tokio::spawn(
+            ActiveRelayActor::new(ActiveRelayActorOptions {
+                url: proxy_url.clone(),
+                entries: Vec::new(),
+                endpoints_present: Default::default(),
+                inbox: inbox_rx,
+                relay_datagrams_send: send_rx,
+                relay_datagrams_recv: recv_tx,
+                connection_opts: RelayConnectionOptions {
+                    secret_key: SecretKey::from_bytes(&[91u8; 32]),
+                    dns_resolver: DnsResolver::new(),
+                    proxy_url: None,
+                    prefer_ipv6: Arc::new(AtomicBool::new(false)),
+                    tls_config: CaTlsConfig::insecure_skip_verify()
+                        .client_config(default_provider())
+                        .expect("infallible"),
+                    auth_token: None,
+                    udp: Default::default(),
+                },
+                stop_token: cancel.clone(),
+                metrics: Default::default(),
+                my_relay: watch.clone(),
+            })
+            .run(),
+        ));
+
+        // Drive several failed dials so exponential backoff grows past 2 s.
+        for target in 1..=8 {
+            wait_for_cond(&changed, || accepted.load(Ordering::SeqCst) >= target, "failed dial")
+                .await?;
+            EntryProbeRig::advance_clock(Duration::from_secs(2)).await;
+        }
+        // Actor is now backing off for several seconds. Enable forwarding and send Wake without
+        // advancing the paused clock by seconds.
+        allow_forward.store(true, Ordering::SeqCst);
+        let (ack_tx, ack_rx) = oneshot::channel();
+        inbox_tx
+            .send(ActiveRelayMessage::Wake {
+                wake_gen: 1,
+                reconnect: true,
+                local_ips: Vec::new(),
+                ack: Some(ack_tx),
+            })
+            .await
+            .std_context("send Wake")?;
+
+        ack_rx.await.std_context("wake ack during backoff")?;
+        let mut updates = watch.watch();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !updates.get().is_some_and(|s| s.is_connected()) {
+                updates.updated().await.expect("watch open");
+            }
+        })
+        .await
+        .std_context("actor must connect immediately after waking from backoff")?;
+
+        cancel.cancel();
+        Ok(())
+    }
+
+    /// ember: `ActiveRelayMessage::Wake` cancels an in-flight stalled `run_dialing` attempt
+    /// instead of waiting for `CONNECT_TIMEOUT` (10 s).
+    #[tokio::test]
+    async fn wake_cancels_stalled_dial_immediately() -> Result {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_relay_map, real_url, _server) = test_utils::run_relay_server().await?;
+        let upstream = format!(
+            "{}:{}",
+            real_url.host_str().expect("host"),
+            real_url.port().expect("port")
+        );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .std_context("bind stall proxy")?;
+        let proxy_url: RelayUrl = format!(
+            "https://127.0.0.1:{}",
+            listener.local_addr().std_context("local addr")?.port()
+        )
+        .parse()
+        .expect("url");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let _proxy = AbortOnDropHandle::new(tokio::spawn({
+            let accepted = accepted.clone();
+            let changed = changed.clone();
+            async move {
+                while let Ok((mut down, _)) = listener.accept().await {
+                    let idx = accepted.fetch_add(1, Ordering::SeqCst);
+                    changed.notify_waiters();
+                    if idx == 0 {
+                        // First dial stalls TLS handshake silently (would wait 10 s CONNECT_TIMEOUT).
+                        tokio::spawn(async move {
+                            let _hold = down;
+                            std::future::pending::<()>().await;
+                        });
+                        continue;
+                    }
+                    let Ok(mut up) = tokio::net::TcpStream::connect(&upstream).await else {
+                        continue;
+                    };
+                    tokio::spawn(async move {
+                        let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
+                    });
+                }
+            }
+        }));
+
+        let watch = HomeRelayWatch::default();
+        watch.set(proxy_url.clone(), RelayConnectionState::Connecting);
+        let (inbox_tx, inbox_rx) = mpsc::channel(16);
+        let (_send_tx, send_rx) = mpsc::channel(16);
+        let (recv_tx, _recv_rx) = mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        let _actor = AbortOnDropHandle::new(tokio::spawn(
+            ActiveRelayActor::new(ActiveRelayActorOptions {
+                url: proxy_url.clone(),
+                entries: Vec::new(),
+                endpoints_present: Default::default(),
+                inbox: inbox_rx,
+                relay_datagrams_send: send_rx,
+                relay_datagrams_recv: recv_tx,
+                connection_opts: RelayConnectionOptions {
+                    secret_key: SecretKey::from_bytes(&[92u8; 32]),
+                    dns_resolver: DnsResolver::new(),
+                    proxy_url: None,
+                    prefer_ipv6: Arc::new(AtomicBool::new(false)),
+                    tls_config: CaTlsConfig::insecure_skip_verify()
+                        .client_config(default_provider())
+                        .expect("infallible"),
+                    auth_token: None,
+                    udp: Default::default(),
+                },
+                stop_token: cancel.clone(),
+                metrics: Default::default(),
+                my_relay: watch.clone(),
+            })
+            .run(),
+        ));
+
+        wait_for_cond(&changed, || accepted.load(Ordering::SeqCst) >= 1, "first stalled dial")
+            .await?;
+
+        let started = tokio::time::Instant::now();
+        let (ack_tx, ack_rx) = oneshot::channel();
+        inbox_tx
+            .send(ActiveRelayMessage::Wake {
+                wake_gen: 1,
+                reconnect: true,
+                local_ips: Vec::new(),
+                ack: Some(ack_tx),
+            })
+            .await
+            .std_context("send Wake during stalled dial")?;
+        ack_rx.await.std_context("wake ack during dial")?;
+
+        let mut updates = watch.watch();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !updates.get().is_some_and(|s| s.is_connected()) {
+                updates.updated().await.expect("watch open");
+            }
+        })
+        .await
+        .std_context("stalled dial must be cancelled and reconnect well below 10s CONNECT_TIMEOUT")?;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "expected fast dial cancellation, took {:?}",
+            started.elapsed()
+        );
+
+        cancel.cancel();
+        Ok(())
+    }
+
+    /// ember: `wake_signal` immediately interrupts a blocked `run_sending` call on `reconnect = true`
+    /// (`RunError::Reconnect`) and tightens the send deadline on `reconnect = false` (`SendTimeout`
+    /// at bounded wake timeout instead of `PING_INTERVAL = 15s`).
+    #[tokio::test(start_paused = true)]
+    async fn wake_signal_interrupts_blocked_run_sending() -> Result {
+        use super::{ConnectedRelayState, RelayConnectionError, RunError, WAKE_PING_UNMEASURED_TIMEOUT};
+
+        let (_relay_map, relay_url, _server) = test_utils::run_relay_server().await?;
+        let client_builder = ActiveRelayActor::create_relay_builder(
+            relay_url.clone(),
+            RelayConnectionOptions {
+                secret_key: SecretKey::from_bytes(&[93u8; 32]),
+                dns_resolver: DnsResolver::new(),
+                proxy_url: None,
+                prefer_ipv6: Arc::new(AtomicBool::new(false)),
+                tls_config: CaTlsConfig::insecure_skip_verify()
+                    .client_config(default_provider())
+                    .expect("infallible"),
+                auth_token: None,
+                udp: Default::default(),
+            },
+        );
+        let client = client_builder.connect().await.std_context("connect relay")?;
+        let (mut client_stream, _client_sink) = client.split();
+
+        let (_inbox_tx, inbox_rx) = mpsc::channel(8);
+        let (_send_tx, send_rx) = mpsc::channel(8);
+        let (recv_tx, _recv_rx) = mpsc::channel(8);
+        let mut actor = ActiveRelayActor::new(ActiveRelayActorOptions {
+            url: relay_url.clone(),
+            entries: Vec::new(),
+            endpoints_present: Default::default(),
+            inbox: inbox_rx,
+            relay_datagrams_send: send_rx,
+            relay_datagrams_recv: recv_tx,
+            connection_opts: RelayConnectionOptions {
+                secret_key: SecretKey::from_bytes(&[93u8; 32]),
+                dns_resolver: DnsResolver::new(),
+                proxy_url: None,
+                prefer_ipv6: Arc::new(AtomicBool::new(false)),
+                tls_config: CaTlsConfig::insecure_skip_verify()
+                    .client_config(default_provider())
+                    .expect("infallible"),
+                auth_token: None,
+                udp: Default::default(),
+            },
+            stop_token: CancellationToken::new(),
+            metrics: Default::default(),
+            my_relay: HomeRelayWatch::default(),
+        });
+        let (wake_tx, wake_rx) = tokio::sync::watch::channel((0u64, false));
+        actor.set_wake_signal(wake_rx);
+
+        let mut state = ConnectedRelayState {
+            ping_tracker: PingTracker::default(),
+            last_packet_src: None,
+            pong_pending: None,
+            established: true,
+            same_endpoint_id_connected: false,
+            test_pong: None,
+        };
+
+        // 1) `reconnect = false` tightens the 15s send timeout to WAKE_PING_UNMEASURED_TIMEOUT (1s).
+        let started = tokio::time::Instant::now();
+        wake_tx.send_replace((1, false));
+        let err = actor
+            .run_sending(
+                std::future::pending::<std::result::Result<(), RunError>>(),
+                &mut state,
+                &mut client_stream,
+            )
+            .await
+            .expect_err("blocked send must time out at bounded wake timeout");
+        assert!(
+            matches!(
+                err,
+                RelayConnectionError::Established {
+                    source: RunError::SendTimeout { .. },
+                    ..
+                }
+            ),
+            "expected SendTimeout, got {err:?}"
+        );
+        assert!(
+            started.elapsed() <= WAKE_PING_UNMEASURED_TIMEOUT + Duration::from_millis(50),
+            "expected bounded send timeout ~1s instead of 15s, got {:?}",
+            started.elapsed()
+        );
+
+        // 2) `reconnect = true` aborts the blocked send immediately with RunError::Reconnect.
+        let started = tokio::time::Instant::now();
+        wake_tx.send_replace((2, true));
+        let err = actor
+            .run_sending(
+                std::future::pending::<std::result::Result<(), RunError>>(),
+                &mut state,
+                &mut client_stream,
+            )
+            .await
+            .expect_err("wake(true) must immediately abort blocked send");
+        assert!(
+            matches!(
+                err,
+                RelayConnectionError::Established {
+                    source: RunError::Reconnect { .. },
+                    ..
+                }
+            ),
+            "expected Reconnect, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "expected immediate abort on wake(true), took {:?}",
+            started.elapsed()
+        );
+
+        Ok(())
+    }
+
+    /// ember: `wake(false)` on a blackholed socket whose RTT has not been measured yet uses
+    /// `WAKE_PING_UNMEASURED_TIMEOUT` (1 s) instead of waiting 5 s (`PING_TIMEOUT`).
+    #[tokio::test]
+    async fn wake_false_unmeasured_rtt_uses_bounded_timeout() -> Result {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_relay_map, real_url, _server) = test_utils::run_relay_server().await?;
+        let upstream = format!(
+            "{}:{}",
+            real_url.host_str().expect("host"),
+            real_url.port().expect("port")
+        );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .std_context("bind blackhole proxy")?;
+        let proxy_url: RelayUrl = format!(
+            "https://127.0.0.1:{}",
+            listener.local_addr().std_context("local addr")?.port()
+        )
+        .parse()
+        .expect("url");
+        let blackhole_first = Arc::new(AtomicBool::new(false));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let _proxy = AbortOnDropHandle::new(tokio::spawn({
+            let blackhole_first = blackhole_first.clone();
+            let accepted = accepted.clone();
+            let changed = changed.clone();
+            async move {
+                while let Ok((down, _)) = listener.accept().await {
+                    let idx = accepted.fetch_add(1, Ordering::SeqCst);
+                    changed.notify_waiters();
+                    let Ok(up) = tokio::net::TcpStream::connect(&upstream).await else {
+                        continue;
+                    };
+                    let (dr, dw) = down.into_split();
+                    let (ur, uw) = up.into_split();
+                    for (mut reader, mut writer) in [
+                        (
+                            Box::new(dr) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+                            Box::new(uw) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+                        ),
+                        (Box::new(ur), Box::new(dw)),
+                    ] {
+                        let blackhole_first = blackhole_first.clone();
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 64 * 1024];
+                            while let Ok(n) = reader.read(&mut buf).await {
+                                if n == 0 {
+                                    break;
+                                }
+                                if idx == 0 && blackhole_first.load(Ordering::SeqCst) {
+                                    continue;
+                                }
+                                if writer.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            if idx == 0 && blackhole_first.load(Ordering::SeqCst) {
+                                std::future::pending::<()>().await;
+                            }
+                        });
+                    }
+                }
+            }
+        }));
+
+        let watch = HomeRelayWatch::default();
+        watch.set(proxy_url.clone(), RelayConnectionState::Connecting);
+        let (inbox_tx, inbox_rx) = mpsc::channel(16);
+        let (_send_tx, send_rx) = mpsc::channel(16);
+        let (recv_tx, _recv_rx) = mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        let _actor = AbortOnDropHandle::new(tokio::spawn(
+            ActiveRelayActor::new(ActiveRelayActorOptions {
+                url: proxy_url.clone(),
+                entries: Vec::new(),
+                endpoints_present: Default::default(),
+                inbox: inbox_rx,
+                relay_datagrams_send: send_rx,
+                relay_datagrams_recv: recv_tx,
+                connection_opts: RelayConnectionOptions {
+                    secret_key: SecretKey::from_bytes(&[94u8; 32]),
+                    dns_resolver: DnsResolver::new(),
+                    proxy_url: None,
+                    prefer_ipv6: Arc::new(AtomicBool::new(false)),
+                    tls_config: CaTlsConfig::insecure_skip_verify()
+                        .client_config(default_provider())
+                        .expect("infallible"),
+                    auth_token: None,
+                    udp: Default::default(),
+                },
+                stop_token: cancel.clone(),
+                metrics: Default::default(),
+                my_relay: watch.clone(),
+            })
+            .run(),
+        ));
+
+        let mut updates = watch.watch();
+        while !updates.get().is_some_and(|s| s.is_connected()) {
+            updates.updated().await.expect("watch open");
+        }
+        let (addr_tx, addr_rx) = oneshot::channel();
+        inbox_tx
+            .send(ActiveRelayMessage::GetLocalAddr(addr_tx))
+            .await
+            .std_context("get local addr")?;
+        let local_ip = addr_rx
+            .await
+            .std_context("local addr reply")?
+            .expect("connected local addr")
+            .ip();
+
+        // Blackhole first socket and trigger Wake(false) with valid local IP.
+        blackhole_first.store(true, Ordering::SeqCst);
+        inbox_tx
+            .send(ActiveRelayMessage::Wake {
+                wake_gen: 1,
+                reconnect: false,
+                local_ips: vec![local_ip],
+                ack: None,
+            })
+            .await
+            .std_context("send Wake(false)")?;
+
+        // Sync with the actor before advancing the paused clock so the bounded ping deadline
+        // is guaranteed to be armed even under heavy parallel test scheduling load.
+        let (sync_tx, sync_rx) = oneshot::channel();
+        inbox_tx
+            .send(ActiveRelayMessage::GetLocalAddr(sync_tx))
+            .await
+            .std_context("sync after Wake(false)")?;
+        sync_rx.await.std_context("sync reply after Wake(false)")?;
+
+        // Advance paused clock by 1.2s (well under 5s PING_TIMEOUT): actor must time out and
+        // redial a second connection!
+        EntryProbeRig::advance_clock(Duration::from_millis(1200)).await;
+        wait_for_cond(
+            &changed,
+            || accepted.load(Ordering::SeqCst) >= 2,
+            "redial within bounded wake timeout (< 1.2s, not 5s)",
+        )
+        .await?;
 
         cancel.cancel();
         Ok(())

@@ -52,6 +52,18 @@ impl PingTracker {
         self.new_ping_with_timeout(timeout)
     }
 
+    /// ember: starts a new ping with an RTT-based timeout bounded to `[min_timeout, max_timeout]`,
+    /// falling back to `unmeasured_timeout` when no RTT has been observed yet.
+    pub fn new_ping_bounded(
+        &mut self,
+        min_timeout: Duration,
+        max_timeout: Duration,
+        unmeasured_timeout: Duration,
+    ) -> [u8; 8] {
+        let timeout = self.bounded_timeout(min_timeout, max_timeout, unmeasured_timeout);
+        self.new_ping_with_timeout(timeout)
+    }
+
     /// Starts a new ping with a custom timeout.
     pub fn new_ping_with_timeout(&mut self, timeout: Duration) -> [u8; 8] {
         let ping_data = rand::random();
@@ -90,6 +102,21 @@ impl PingTracker {
             .unwrap_or(self.max_timeout)
     }
 
+    /// ember: computes a bounded RTT-based timeout in `[min_timeout, max_timeout]`, falling back to
+    /// `unmeasured_timeout` (also capped to `max_timeout`) when no RTT has been measured yet.
+    pub fn bounded_timeout(
+        &self,
+        min_timeout: Duration,
+        max_timeout: Duration,
+        unmeasured_timeout: Duration,
+    ) -> Duration {
+        let cap = self.max_timeout.min(max_timeout);
+        let floor = min_timeout.min(cap);
+        self.last_rtt
+            .map(|rtt| rtt.saturating_mul(3).clamp(floor, cap))
+            .unwrap_or_else(|| unmeasured_timeout.clamp(floor, cap))
+    }
+
     /// Cancel-safe waiting for a ping timeout.
     ///
     /// Unless the most recent sent ping times out, this will never return.
@@ -102,5 +129,37 @@ impl PingTracker {
             }
             None => std::future::pending().await,
         }
+    }
+}
+
+#[cfg(all(test, not(wasm_browser)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_timeout_uses_unmeasured_and_clamps_rtt() {
+        let mut tracker = PingTracker::default();
+        let min = Duration::from_millis(250);
+        let max = Duration::from_millis(1500);
+        let unmeasured = Duration::from_secs(1);
+
+        assert_eq!(tracker.ping_timeout(), PING_TIMEOUT);
+        assert_eq!(tracker.bounded_timeout(min, max, unmeasured), unmeasured);
+
+        // Low RTT clamps to floor.
+        tracker.last_rtt = Some(Duration::from_millis(10));
+        assert_eq!(tracker.bounded_timeout(min, max, unmeasured), min);
+
+        // Mid RTT uses 3x RTT.
+        tracker.last_rtt = Some(Duration::from_millis(200));
+        assert_eq!(
+            tracker.bounded_timeout(min, max, unmeasured),
+            Duration::from_millis(600)
+        );
+
+        // High RTT clamps to ceiling rather than 5s PING_TIMEOUT.
+        tracker.last_rtt = Some(Duration::from_secs(2));
+        assert_eq!(tracker.ping_timeout(), PING_TIMEOUT);
+        assert_eq!(tracker.bounded_timeout(min, max, unmeasured), max);
     }
 }

@@ -378,6 +378,18 @@ impl RemoteMap {
         }
     }
 
+    /// ember: pings already-open QUIC paths over `url` once it reconnects after [`crate::Endpoint::wake`],
+    /// without clearing `relay_lost` or reopening closed paths.
+    pub(super) fn ping_relay_paths(&mut self, url: &RelayUrl) {
+        let read = self.senders.read_only();
+        let guard = read.guard();
+        for sender in read.values(&guard) {
+            sender
+                .try_send(RemoteStateMessage::PingRelayPaths(url.clone()))
+                .ok();
+        }
+    }
+
     async fn wait_ack(&mut self, rx: oneshot::Receiver<()>) {
         tokio::pin!(rx);
         loop {

@@ -612,3 +612,26 @@ async fn wake_concurrent_and_after_close_is_safe() -> Result {
     server_task.abort();
     Ok(())
 }
+
+
+#[tokio::test]
+async fn wake_false_preserves_direct_udp_port() -> Result {
+    let ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await?;
+
+    let before: Vec<_> = ep.bound_sockets().into_iter().collect();
+    assert!(!before.is_empty(), "endpoint should have at least one bound UDP socket");
+
+    ep.wake(false).await;
+
+    let after: Vec<_> = ep.bound_sockets().into_iter().collect();
+    assert_eq!(
+        before, after,
+        "wake(false) must preserve bound UDP sockets/ports so healthy direct paths are not broken"
+    );
+
+    ep.close().await;
+    Ok(())
+}

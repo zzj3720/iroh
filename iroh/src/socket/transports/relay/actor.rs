@@ -1221,8 +1221,15 @@ impl ActiveRelayActor {
                                 self.pending_wake_ack = ack;
                                 break Err(e!(RunError::Reconnect));
                             }
-                            match client_stream.local_addr() {
-                                Some(addr) if local_ips.contains(&addr.ip()) => {
+                            let addr_valid = match client_stream.local_addr() {
+                                Some(addr) => Some(local_ips.contains(&addr.ip())),
+                                #[cfg(wasm_browser)]
+                                None => Some(true),
+                                #[cfg(not(wasm_browser))]
+                                None => None,
+                            };
+                            match addr_valid {
+                                Some(true) => {
                                     if let Some(ack) = ack {
                                         let _ = ack.send(());
                                     }
@@ -1239,7 +1246,7 @@ impl ActiveRelayActor {
                                     let fut = client_sink.send(ClientToRelayMsg::Ping(data));
                                     self.run_sending(fut, &mut state, &mut client_stream).await?;
                                 }
-                                Some(_) => {
+                                Some(false) => {
                                     self.pending_wake_ack = ack;
                                     break Err(e!(RunError::LocalIpInvalid));
                                 }

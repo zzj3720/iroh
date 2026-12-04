@@ -2004,8 +2004,15 @@ impl Actor {
     async fn handle_wake(&mut self, reconnect_relays: bool) {
         debug!(reconnect_relays, "endpoint wake triggered");
 
-        if let Err(err) = self.transports_network_change.rebind_ip() {
-            warn!("failed to rebind IP transports on wake: {err:?}");
+        // Only rebind IP sockets when proactively recovering after a network change, retry, or long
+        // sleep (`reconnect_relays == true`). On `false` (same-network foreground return), keep the
+        // existing UDP socket/port intact so healthy LAN and hole-punched direct paths survive
+        // without re-hole-punching; if OS interfaces actually changed while suspended, `netmon`
+        // below triggers full `handle_network_change(is_major = true)`.
+        if reconnect_relays {
+            if let Err(err) = self.transports_network_change.rebind_ip() {
+                warn!("failed to rebind IP transports on wake: {err:?}");
+            }
         }
 
         let arm_until = Instant::now() + Duration::from_secs(5);
@@ -2018,19 +2025,35 @@ impl Actor {
             self.wake_ping_pending.insert(status.url().clone(), state);
         }
 
-        self.transports_network_change
-            .wake_relays(reconnect_relays)
-            .await;
+        if n0_future::time::timeout(
+            Duration::from_secs(5),
+            self.transports_network_change.wake_relays(reconnect_relays),
+        )
+        .await
+        .is_err()
+        {
+            warn!(reconnect_relays, "wake_relays timed out after 5s");
+        }
 
-        #[cfg(not(wasm_browser))]
-        self.sock.dns_resolver.reset();
-        self.re_stun(UpdateReason::LinkChangeMajor);
+        if reconnect_relays {
+            #[cfg(not(wasm_browser))]
+            self.sock.dns_resolver.reset();
+            self.re_stun(UpdateReason::LinkChangeMajor);
+        }
 
         // Also trigger a netmon refresh in case local interfaces actually changed while suspended;
         // if interfaces are unchanged, netmon quietly no-ops.
-        self.network_monitor.network_change().await.ok();
+        if n0_future::time::timeout(
+            Duration::from_secs(5),
+            self.network_monitor.network_change(),
+        )
+        .await
+        .is_err()
+        {
+            warn!(reconnect_relays, "network_monitor.network_change timed out after 5s");
+        }
 
-        self.schedule_quic_network_change(true);
+        self.schedule_quic_network_change(reconnect_relays);
     }
 
     fn schedule_quic_network_change(&mut self, is_major: bool) {

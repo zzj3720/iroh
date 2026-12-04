@@ -83,6 +83,29 @@ or
 
 > **Note:** this shared token does not support revocation other than updating the config and restarting the service.
 
+### Signed token (issued by your own service, verified locally)
+
+Requires connecting clients to present a token an issuer signed for their own endpoint id: a
+compact JWS (JWT) signed with Ed25519 (`alg: EdDSA`), whose `sub` is the endpoint id (hex or
+base32) and whose `exp` has not passed. The relay handshake proves the client holds that endpoint's
+secret key, so a token copied off one client is of no use to another. The relay verifies tokens on
+its own: it asks nothing of the issuer while clients connect.
+
+```toml
+[access.signed_token]
+# The issuer's Ed25519 public keys, base64url (a JWK's `x`) or hex. A token signed by any verifies.
+keys = ["<public key>"]
+# Optional: the `iss` claim and the `typ` header a token must carry.
+issuer = "my-issuer"
+typ = "relay+jwt"
+# `false` admits every client and only counts them (metrics `access_token_valid`,
+# `access_token_missing`, `access_token_invalid`), to see who carries a token before requiring it.
+enforce = true
+```
+
+Clients present the token as the shared token is presented (`RelayConfig::with_auth_token`).
+Denied connections are counted in `access_token_denied`.
+
 ### HTTP callout (external auth service)
 
 The relay calls an external HTTP endpoint for each incoming connection,

@@ -28,6 +28,8 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 use tracing_subscriber::{EnvFilter, prelude::*};
 use url::Url;
+
+mod signed_token;
 use webpki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
 /// The default `http_bind_port` when using `--dev`.
@@ -200,6 +202,20 @@ enum AccessConfig {
     /// access.shared_token = ["token-a", "token-b"]
     /// ```
     SharedToken(Vec<String>),
+    /// Allows only clients that present a token an issuer signed for their endpoint id
+    /// (`signed_token.rs`): an Ed25519 JWT whose `sub` is the endpoint id the relay handshake proved.
+    ///
+    /// # Example
+    ///
+    /// ```toml
+    /// [access.signed_token]
+    /// keys = ["<the issuer's Ed25519 public key, base64url or hex>"]
+    /// issuer = "stillfail-cloud"
+    /// typ = "stillfail-relay+jwt"
+    /// enforce = false   # admit everyone and only count who carries a valid token
+    /// ```
+    #[serde(rename = "signed_token")]
+    SignedToken(signed_token::SignedTokenConfig),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -244,6 +260,9 @@ impl TryFrom<AccessConfig> for Arc<dyn iroh_relay::server::DynAccessControl> {
                     bail_any!("access.shared_token must not be empty or contain empty strings");
                 }
                 Ok(Arc::new(SharedTokenAccess(tokens)))
+            }
+            AccessConfig::SignedToken(config) => {
+                Ok(Arc::new(signed_token::SignedTokenAccess::new(config)?))
             }
         }
     }
@@ -608,6 +627,7 @@ async fn main() -> Result<()> {
     debug!("{relay_config:#?}");
 
     let mut relay = relay::Server::spawn(relay_config).await?;
+    signed_token::count_into(relay.metrics().server.clone());
 
     tokio::select! {
         biased;
@@ -915,6 +935,39 @@ mod tests {
             config.access,
             AccessConfig::SharedToken(vec!["token-a".to_string(), "token-b".to_string()])
         );
+
+        let config = r#"
+            [access.signed_token]
+            keys = ["O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik"]
+            issuer = "stillfail-cloud"
+            enforce = false
+        "#;
+        let config = Config::from_str(config)?;
+        assert_eq!(
+            config.access,
+            AccessConfig::SignedToken(signed_token::SignedTokenConfig {
+                keys: vec!["O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik".to_string()],
+                issuer: Some("stillfail-cloud".to_string()),
+                typ: None,
+                enforce: false,
+            })
+        );
+        assert!(build_relay_config(config).await.is_ok());
+
+        let config = r#"
+            access.signed_token = { keys = ["O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik"] }
+        "#;
+        let config = Config::from_str(config)?;
+        let AccessConfig::SignedToken(signed) = &config.access else {
+            panic!("not signed_token: {:?}", config.access);
+        };
+        assert!(signed.enforce, "enforced unless said otherwise");
+
+        let config = r#"
+            access.signed_token = { keys = [] }
+        "#;
+        let config = Config::from_str(config)?;
+        assert!(build_relay_config(config).await.is_err(), "no key");
 
         Ok(())
     }

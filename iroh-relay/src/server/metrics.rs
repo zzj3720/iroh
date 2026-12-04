@@ -148,6 +148,19 @@ pub struct Metrics {
     ///
     /// The number is *included* in `http_connections_closed` (not in addition to).
     pub http_connections_errored: Counter,
+
+    /*
+     * Metrics about signed access tokens (the relay binary's `access.signed_token`)
+     */
+    /// Connections that presented a valid signed access token.
+    pub access_token_valid: Counter,
+    /// Connections that presented no access token.
+    pub access_token_missing: Counter,
+    /// Connections that presented an access token that did not verify (bad signature, expired,
+    /// issued for another endpoint, malformed).
+    pub access_token_invalid: Counter,
+    /// Connections denied for want of a valid access token (only while it is enforced).
+    pub access_token_denied: Counter,
 }
 
 /// All metrics tracked in the relay server.

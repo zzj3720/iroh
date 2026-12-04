@@ -72,3 +72,17 @@ Selectors may also call `PathSelection::ping` to request one single-path QUIC `P
 specific open path incarnation after `select_path` applies the selection. `iroh` forwards each distinct request
 at most once per pass without adding probe timers, budgets, or transport restrictions of its own, and ignores
 closed connections, closed paths, generation mismatches, and disabled relays without error.
+
+`Endpoint::wake(&self, reconnect_relays: bool)` recovers an endpoint after process suspension or an OS foreground
+transition even when local network interfaces appear unchanged (where `Endpoint::network_change` is swallowed by
+`netwatch`'s 250 ms debounce and interface-diff check, leaving half-open relay TCP sockets stalled until the 15 s
+`PING_INTERVAL` + up to 5 s `PING_TIMEOUT`). It immediately rebinds IP sockets, resets DNS, refreshes STUN/netmon,
+wakes every relay transport (including all single-relay transports under `home_on_every_relay`), and probes QUIC
+paths (`notify_quic_network_change(true)`). When `reconnect_relays` is `true`, active relay actors drop stale
+sockets and enter dialing before QUIC path pings are sent (buffering those probes for the fresh relay socket and
+avoiding `SameEndpointIdConnected` races); when `false`, connected relay sockets run a bounded RTT health check
+(`250 ms`–`1500 ms`, `1 s` if unmeasured) so healthy links are preserved without disruption while dead links fail
+fast. Across both modes, `wake` breaks actors out of `sleep_backoff` (up to 16 s), cancels stalled `run_dialing`
+handshakes (up to 10 s), interrupts blocked `run_sending` writes (up to 15 s) via an out-of-band watch signal, and
+pings already-open QUIC paths over any wake-recovering home relay once it finishes reconnecting (without altering
+`relay_lost` or reopening closed paths).

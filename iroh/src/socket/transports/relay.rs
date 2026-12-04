@@ -257,6 +257,22 @@ impl RelayNetworkChangeSender {
         self.send_relay_actor(RelayActorMessage::Reconnect);
     }
 
+    /// ember: wakes all active relay links after process suspension / foreground transition.
+    pub(super) async fn wake(&self, reconnect: bool) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .sender
+            .send(RelayActorMessage::Wake {
+                reconnect,
+                done: tx,
+            })
+            .await
+            .is_ok()
+        {
+            rx.await.ok();
+        }
+    }
+
     pub(super) fn set_relay_entries(&self, entries: Vec<(RelayUrl, Vec<RelayUrl>)>) {
         self.send_relay_actor(RelayActorMessage::SetEntries(entries));
     }

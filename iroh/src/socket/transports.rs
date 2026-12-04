@@ -729,6 +729,25 @@ impl NetworkChangeSender {
         }
     }
 
+    /// ember: wakes every relay transport after process suspension / foreground transition
+    /// (`Endpoint::wake`), including all single-relay transports under `home_on_every_relay`.
+    pub(crate) async fn wake_relays(&self, reconnect: bool) {
+        n0_future::join_all(self.relay.iter().map(|relay| relay.wake(reconnect))).await;
+    }
+
+    /// ember: rebinds IP transports only, without sending `MaybeCloseRelaysOnRebind` to relays.
+    pub(crate) fn rebind_ip(&self) -> std::io::Result<()> {
+        let mut res = Ok(());
+        #[cfg(not(wasm_browser))]
+        for transport in &self.ip {
+            if let Err(err) = transport.rebind() {
+                warn!("failed to rebind {:?}", err);
+                res = Err(err);
+            }
+        }
+        res
+    }
+
     pub(crate) fn set_relay_entries(&self, entries: Vec<(RelayUrl, Vec<RelayUrl>)>) {
         for relay in &self.relay {
             relay.set_relay_entries(entries.clone());

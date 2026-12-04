@@ -1805,6 +1805,28 @@ impl Endpoint {
         self.inner.network_change().await;
     }
 
+    /// ember: wakes the endpoint after process suspension or an OS foreground transition, even
+    /// when local network interfaces appear unchanged.
+    ///
+    /// Unlike [`Self::network_change`], this bypasses `netwatch`'s debounce and interface-diff
+    /// suppression so IP sockets rebind, DNS resets, QUIC paths are probed immediately, and active
+    /// relay links recover without waiting for periodic keepalives.
+    ///
+    /// When `reconnect_relays` is `true`, active relay links drop their previous sockets and dial
+    /// fresh connections immediately (0 ms ping timeout wait; also wakes actors out of backoff,
+    /// stalled dials, or blocked sends). When `false`, connected relay links run an immediate
+    /// bounded-timeout health check and reconnect as soon as it fails or the socket's local IP is
+    /// no longer valid, while dialing or backing-off actors wake immediately.
+    ///
+    /// If the endpoint is closed, this method logs a debug message and ignores the request.
+    pub async fn wake(&self, reconnect_relays: bool) {
+        if self.is_closed() {
+            debug!("Attempting to wake a closed endpoint. Ignoring.");
+            return;
+        }
+        self.inner.wake(reconnect_relays).await;
+    }
+
     // # Methods to update internal state.
 
     /// Sets the initial user-defined data to be published in Address Lookups for this endpoint.

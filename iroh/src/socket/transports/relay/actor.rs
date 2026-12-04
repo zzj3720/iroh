@@ -217,6 +217,9 @@ enum ActiveRelayMessage {
     UpdateEntries(Vec<RelayUrl>, mpsc::Sender<ActiveRelayMessage>),
     /// ember: the link dialed again (`Endpoint::set_relay_udp`); none is dialed while not connected.
     Reconnect,
+    /// stillfail: the relay's config was inserted again with another `auth_token` (a token renewed): every dial from
+    /// now on presents it. A connection already up is kept; the relay checked the token it came with.
+    UpdateAuthToken(Option<String>),
     #[cfg(test)]
     GetLocalAddr(oneshot::Sender<Option<SocketAddr>>),
     #[cfg(test)]
@@ -547,6 +550,15 @@ impl ActiveRelayActor {
         Some(best.clone())
     }
 
+    fn set_auth_token(&mut self, token: Option<String>) {
+        if self.connection_opts.auth_token == token {
+            return;
+        }
+        self.connection_opts.auth_token = token;
+        self.relay_client_builder =
+            Self::create_relay_builder(self.access.clone(), self.connection_opts.clone());
+    }
+
     fn set_access(&mut self, access: RelayUrl) {
         self.relay_client_builder =
             Self::create_relay_builder(access.clone(), self.connection_opts.clone());
@@ -718,6 +730,7 @@ impl ActiveRelayActor {
                             self.trigger_probe_now();
                         }
                         ActiveRelayMessage::Reconnect => {}
+                        ActiveRelayMessage::UpdateAuthToken(token) => self.set_auth_token(token),
                         #[cfg(test)]
                         ActiveRelayMessage::GetLocalAddr(sender) => {
                             sender.send(None).ok();
@@ -892,6 +905,7 @@ impl ActiveRelayActor {
                             self.trigger_probe_now();
                         }
                         ActiveRelayMessage::Reconnect => {}
+                        ActiveRelayMessage::UpdateAuthToken(token) => self.set_auth_token(token),
                         #[cfg(test)]
                         ActiveRelayMessage::GetLocalAddr(sender) => {
                             sender.send(None).ok();
@@ -1058,6 +1072,7 @@ impl ActiveRelayActor {
                             }
                         }
                         ActiveRelayMessage::Reconnect => break Err(e!(RunError::Reconnect)),
+                        ActiveRelayMessage::UpdateAuthToken(token) => self.set_auth_token(token),
                         ActiveRelayMessage::CheckConnection { local_ips } => {
                             match client_stream.local_addr() {
                                 Some(addr) if local_ips.contains(&addr.ip()) => {
@@ -1746,6 +1761,15 @@ impl RelayActor {
     /// the relay this actor was bound to be home on is its again, one another transport was is excluded again, and an
     /// actor home on none takes one it may be home on. Returns `true` if `url` is now this actor's connecting home.
     async fn insert_relay(&mut self, url: RelayUrl, config: Arc<RelayConfig>) -> bool {
+        // stillfail: a token renewed reaches the actor already running for it, whose dials read their options once
+        // as it started (`start_active_relay`). (One for another transport ends below.)
+        if let Some(handle) = self.active_relays.get(&url) {
+            handle
+                .inbox_addr
+                .send(ActiveRelayMessage::UpdateAuthToken(config.auth_token.clone()))
+                .await
+                .ok();
+        }
         if self.config.own.as_ref() == Some(&url) {
             self.config.relay_map.insert(url.clone(), config);
         } else if self.config.others.contains(&url) {

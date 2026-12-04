@@ -6724,4 +6724,58 @@ mod tests {
 
         Ok(())
     }
+
+    /// stillfail: a token given again for a relay already dialed (its config inserted again, as a renewed token is)
+    /// is the one its next dial presents: an endpoint refused for its old token comes online with the new one.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_endpoint_relay_auth_token_renewed() -> Result {
+        const TOKEN: &str = "renewed-token";
+
+        #[derive(Debug)]
+        struct TokenAccess(&'static str);
+
+        impl iroh_relay::server::AccessControl for TokenAccess {
+            async fn on_connect(&self, request: &iroh_relay::server::ClientRequest) -> Access {
+                if request.auth_token().as_deref() == Some(self.0) {
+                    Access::Allow
+                } else {
+                    Access::Deny { reason: None }
+                }
+            }
+        }
+
+        let (_relay_map, relay_url, _guard) =
+            run_relay_server_with_access(false, Arc::new(TokenAccess(TOKEN))).await?;
+        let stale: RelayMap = RelayConfig::new(relay_url.clone(), None)
+            .with_auth_token("stale-token")
+            .into();
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(stale))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        let mut stream = ep.home_relay_status().stream();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(status) = stream.next().await {
+                if status.iter().any(|s| s.last_error().is_some()) {
+                    return;
+                }
+            }
+            panic!("home relay stream ended");
+        })
+        .await
+        .std_context("waiting for the stale token to be refused")?;
+
+        ep.insert_relay(
+            relay_url.clone(),
+            Arc::new(RelayConfig::new(relay_url, None).with_auth_token(TOKEN)),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(20), ep.online())
+            .await
+            .std_context("waiting for the renewed token to be taken")?;
+        Ok(())
+    }
 }
+

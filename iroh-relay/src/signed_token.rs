@@ -463,6 +463,8 @@ mod tests {
         };
 
         let server = spawn(true).await?;
+        // (both relays count into the first one's metrics: there is one `METRICS` a process)
+        count_into(server.metrics().server.clone());
         let url: RelayUrl = format!("http://{}", server.http_addr().unwrap()).parse()?;
         let a = SecretKey::from_bytes(&[2; 32]);
         let b = SecretKey::from_bytes(&[3; 32]);
@@ -493,6 +495,18 @@ mod tests {
         let url: RelayUrl = format!("http://{}", observing.http_addr().unwrap()).parse()?;
         let _b = connect(url.clone(), b, None).await?;
         let _a = connect(url, a, Some(for_a)).await?;
+
+        let m = &server.metrics().server;
+        assert_eq!(
+            [
+                m.access_token_valid.get(),
+                m.access_token_missing.get(),
+                m.access_token_invalid.get(),
+                m.access_token_denied.get(),
+            ],
+            [2, 2, 2, 3],
+            "valid, missing, invalid, denied"
+        );
         Ok(())
     }
 }

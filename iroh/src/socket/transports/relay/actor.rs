@@ -550,13 +550,15 @@ impl ActiveRelayActor {
         Some(best.clone())
     }
 
-    fn set_auth_token(&mut self, token: Option<String>) {
+    /// Whether the token changed.
+    fn set_auth_token(&mut self, token: Option<String>) -> bool {
         if self.connection_opts.auth_token == token {
-            return;
+            return false;
         }
         self.connection_opts.auth_token = token;
         self.relay_client_builder =
             Self::create_relay_builder(self.access.clone(), self.connection_opts.clone());
+        true
     }
 
     fn set_access(&mut self, access: RelayUrl) {
@@ -730,7 +732,13 @@ impl ActiveRelayActor {
                             self.trigger_probe_now();
                         }
                         ActiveRelayMessage::Reconnect => {}
-                        ActiveRelayMessage::UpdateAuthToken(token) => self.set_auth_token(token),
+                        // stillfail: a dial refused for want of this token is tried again at once, not after the
+                        // backoff's sleep (up to 16 s).
+                        ActiveRelayMessage::UpdateAuthToken(token) => {
+                            if self.set_auth_token(token) {
+                                return true;
+                            }
+                        }
                         #[cfg(test)]
                         ActiveRelayMessage::GetLocalAddr(sender) => {
                             sender.send(None).ok();
@@ -905,7 +913,12 @@ impl ActiveRelayActor {
                             self.trigger_probe_now();
                         }
                         ActiveRelayMessage::Reconnect => {}
-                        ActiveRelayMessage::UpdateAuthToken(token) => self.set_auth_token(token),
+                        ActiveRelayMessage::UpdateAuthToken(token) => {
+                            if self.set_auth_token(token) {
+                                // (a dial on its way with the old token is made again with the new)
+                                dialing_fut.set(self.dial_relay());
+                            }
+                        }
                         #[cfg(test)]
                         ActiveRelayMessage::GetLocalAddr(sender) => {
                             sender.send(None).ok();
@@ -1072,7 +1085,9 @@ impl ActiveRelayActor {
                             }
                         }
                         ActiveRelayMessage::Reconnect => break Err(e!(RunError::Reconnect)),
-                        ActiveRelayMessage::UpdateAuthToken(token) => self.set_auth_token(token),
+                        ActiveRelayMessage::UpdateAuthToken(token) => {
+                            self.set_auth_token(token);
+                        }
                         ActiveRelayMessage::CheckConnection { local_ips } => {
                             match client_stream.local_addr() {
                                 Some(addr) if local_ips.contains(&addr.ip()) => {

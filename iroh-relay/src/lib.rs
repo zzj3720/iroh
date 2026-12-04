@@ -32,6 +32,7 @@
 
 pub mod client;
 pub mod defaults;
+pub mod delegate;
 pub mod http;
 mod key_cache;
 mod ping_tracker;

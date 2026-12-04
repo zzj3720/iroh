@@ -318,6 +318,17 @@ enum DialError {
     Connect { source: ConnectError },
 }
 
+/// ember: the token a probe of an entrance gives the relay. A relay admitting endpoints by a token issued for their id
+/// would refuse the probe's distinct identity the endpoint's own token, so a token issued for the endpoint is handed on
+/// to it ([`iroh_relay::delegate`]); any other token (a shared one) goes as it is.
+fn probe_token(owner: &SecretKey, token: String, probe: EndpointId) -> String {
+    if iroh_relay::delegate::is_issued_token(&token) {
+        iroh_relay::delegate::delegate(owner, &token, probe)
+    } else {
+        token
+    }
+}
+
 /// ember: round metadata and next-delay reply channel for [`ActiveRelayActor::start_entry_probes`], keeping all
 /// adaptive-backoff state inside [`ActiveRelayActor`].
 #[derive(Debug)]
@@ -482,7 +493,10 @@ impl ActiveRelayActor {
         url: RelayUrl,
         mut opts: RelayConnectionOptions,
     ) -> Option<(RelayUrl, Duration)> {
-        opts.secret_key = SecretKey::generate();
+        let owner = std::mem::replace(&mut opts.secret_key, SecretKey::generate());
+        opts.auth_token = opts
+            .auth_token
+            .map(|token| probe_token(&owner, token, opts.secret_key.public()));
         let builder = Self::create_relay_builder(url.clone(), opts);
         time::timeout(CONNECT_TIMEOUT, async move {
             let client = builder.connect().await.ok()?;
@@ -2177,6 +2191,24 @@ mod tests {
         RelayConnectionOptions, RelayConnectionState, RelayRecvDatagram, RelaySendItem,
         UNDELIVERABLE_DATAGRAM_TIMEOUT,
     };
+
+    /// ember: a probe of an entrance hands the endpoint's issued token on to its own identity, and leaves any other
+    /// token as it is.
+    #[test]
+    fn entry_probes_hand_an_issued_token_on() {
+        let owner = SecretKey::from_bytes(&[1; 32]);
+        let probe = SecretKey::from_bytes(&[2; 32]).public();
+        let handed = super::probe_token(&owner, "h.p.s".into(), probe);
+        let (token, signature) = iroh_relay::delegate::split(&handed).unwrap();
+        assert_eq!(token, "h.p.s");
+        assert!(
+            owner
+                .public()
+                .verify(&iroh_relay::delegate::message(probe, token), &signature)
+                .is_ok()
+        );
+        assert_eq!(super::probe_token(&owner, "shared".into(), probe), "shared");
+    }
     use crate::socket::transports::relay::RELAY_DATAGRAM_QUEUE;
     use crate::{dns::DnsResolver, test_utils};
 

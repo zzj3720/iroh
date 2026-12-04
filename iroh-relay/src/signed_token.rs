@@ -10,6 +10,11 @@
 //! Nothing is asked of the issuer while a client connects: the relay verifies on its own, so it
 //! keeps admitting clients while the issuer is unreachable.
 //!
+//! An owner's token handed on to another endpoint of it ([`iroh_relay::delegate`]: the token, `~`, the owner's
+//! signature over the endpoint's id and the token) is valid for that endpoint when the token is for its owner (its
+//! `sub`) and that owner's key made the signature: an owner's endpoints of other ids (a relay probe, a keeper, an
+//! endpoint per relay) need no token of their own from the issuer.
+//!
 //! With `enforce = false` every client is admitted and the outcome only counted
 //! (`access_token_valid`, `access_token_missing`, `access_token_invalid`), to see how many clients
 //! carry a token before enforcing it.
@@ -20,7 +25,10 @@ use std::{
 };
 
 use iroh_base::{EndpointId, PublicKey, Signature};
-use iroh_relay::server::{Access, AccessControl, ClientRequest, Metrics};
+use iroh_relay::{
+    delegate,
+    server::{Access, AccessControl, ClientRequest, Metrics},
+};
 use n0_error::{AnyError, Result, bail_any};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
@@ -111,6 +119,23 @@ impl SignedTokenAccess {
         if token.len() > MAX_TOKEN_LEN {
             return Err("too long");
         }
+        if token.contains(delegate::SEPARATOR) {
+            let (owner_token, signature) = delegate::split(token).ok_or("delegation encoding")?;
+            let owner = self.check_issued(owner_token, None, now)?;
+            return owner
+                .verify(&delegate::message(endpoint, owner_token), &signature)
+                .map_err(|_| "delegation signature");
+        }
+        self.check_issued(token, Some(endpoint), now).map(|_| ())
+    }
+
+    /// Checks a token the issuer signed, for `endpoint` when given; the endpoint it names.
+    fn check_issued(
+        &self,
+        token: &str,
+        endpoint: Option<EndpointId>,
+        now: u64,
+    ) -> Result<EndpointId, &'static str> {
         let mut parts = token.split('.');
         let (Some(header), Some(payload), Some(signature), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -141,7 +166,7 @@ impl SignedTokenAccess {
         }
         let claims: Claims = decode_json(payload).ok_or("claims")?;
         let subject: EndpointId = claims.sub.parse().map_err(|_| "sub")?;
-        if subject != endpoint {
+        if endpoint.is_some_and(|endpoint| subject != endpoint) {
             return Err("issued for another endpoint");
         }
         if claims.exp.saturating_add(LEEWAY_SECS) <= now {
@@ -157,7 +182,7 @@ impl SignedTokenAccess {
         {
             return Err("iss");
         }
-        Ok(())
+        Ok(subject)
     }
 }
 
@@ -387,6 +412,54 @@ mod tests {
     }
 
     #[test]
+    fn an_owner_hands_its_token_on_to_another_endpoint_of_its() {
+        let issuer = SecretKey::from_bytes(&[1; 32]);
+        let owner = SecretKey::from_bytes(&[2; 32]);
+        let aux = SecretKey::from_bytes(&[6; 32]).public();
+        let other = SecretKey::from_bytes(&[7; 32]).public();
+        let access = access(&issuer, true);
+        let invalid = |t: &str, at: EndpointId| {
+            matches!(access.verdict(Some(t), at, NOW), Verdict::Invalid(_))
+        };
+        let owners = token(&issuer, owner.public(), NOW + 3600);
+        let handed = delegate::delegate(&owner, &owners, aux);
+        assert_eq!(access.verdict(Some(&handed), aux, NOW), Verdict::Valid);
+        // Handed to one endpoint, of no use to any other, the owner itself among them.
+        assert!(invalid(&handed, other), "another endpoint");
+        assert!(invalid(&handed, owner.public()), "the owner");
+        // Signed by a key other than the owner's.
+        let stranger = SecretKey::from_bytes(&[3; 32]);
+        assert!(
+            invalid(&delegate::delegate(&stranger, &owners, aux), aux),
+            "not the owner's signature"
+        );
+        // The signature over another token than the one it carries.
+        let later = token(&issuer, owner.public(), NOW + 7200);
+        let (_, signature) = delegate::split(&delegate::delegate(&owner, &later, aux)).unwrap();
+        let swapped = format!(
+            "{owners}~{}",
+            data_encoding::BASE64URL_NOPAD.encode(&signature.to_bytes())
+        );
+        assert!(invalid(&swapped, aux), "signed over another token");
+        // The owner's token must hold: expired, or the issuer's not, it hands nothing on.
+        let expired = token(&issuer, owner.public(), NOW - LEEWAY_SECS);
+        assert!(
+            invalid(&delegate::delegate(&owner, &expired, aux), aux),
+            "expired"
+        );
+        let forged = token(&stranger, owner.public(), NOW + 3600);
+        assert!(
+            invalid(&delegate::delegate(&owner, &forged, aux), aux),
+            "not the issuer's"
+        );
+        // Handed on twice: only the owner's own token is handed on.
+        let twice = delegate::delegate(&SecretKey::from_bytes(&[6; 32]), &handed, other);
+        assert!(invalid(&twice, other), "a delegation of a delegation");
+        assert!(invalid(&format!("{owners}~"), aux));
+        assert!(invalid(&format!("{owners}~AAAA"), aux));
+    }
+
+    #[test]
     fn any_listed_key_verifies() {
         let old = SecretKey::from_bytes(&[1; 32]);
         let new = SecretKey::from_bytes(&[5; 32]);
@@ -490,6 +563,16 @@ mod tests {
             "expired"
         );
         let _a = connect(url.clone(), a.clone(), Some(for_a.clone())).await?;
+        // An endpoint of a's other than a: let in by a's token handed on to it, and only that endpoint.
+        let probe = SecretKey::from_bytes(&[8; 32]);
+        let handed = iroh_relay::delegate::delegate(&a, &for_a, probe.public());
+        assert!(
+            connect(url.clone(), b.clone(), Some(handed.clone()))
+                .await
+                .is_err(),
+            "handed on to another endpoint"
+        );
+        let _probe = connect(url.clone(), probe, Some(handed)).await?;
 
         let observing = spawn(false).await?;
         let url: RelayUrl = format!("http://{}", observing.http_addr().unwrap()).parse()?;
@@ -504,7 +587,8 @@ mod tests {
                 m.access_token_invalid.get(),
                 m.access_token_denied.get(),
             ],
-            [2, 2, 2, 3],
+            // (the delegation let in counts as valid; the one on another endpoint as invalid and denied)
+            [3, 2, 3, 4],
             "valid, missing, invalid, denied"
         );
         Ok(())

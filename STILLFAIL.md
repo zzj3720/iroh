@@ -40,14 +40,26 @@ Custom selectors can compare `PathSelectionData::connection()` weak identities t
 with noq's path generation, same-path RTT epoch and actual ACK sample sequence. Snapshot
 reads and initial PATH_RESPONSE estimates are not sustained quality evidence.
 
-Alternate relay-entrance probes (`ActiveRelayActor::start_entry_probes`) back off exponentially from 30 s up to 5 min
-(`30 -> 60 -> 120 -> 240 -> 300` s) whenever a round finds no candidate and none is being observed. Observing a
-candidate, switching entrances, updating `entries`, reconnecting after a failure, or receiving a major network-change
-connection check (`ActiveRelayMessage::CheckConnection`) resets the interval to 30 s; connection failures and major
-network changes also wake an immediate probe round. Probes keep ephemeral identities, require an alternate entrance to
-be strictly more than 20% faster and at least 10 ms faster (`ENTRY_MIN_GAIN`) — switching immediately on the first
-comparison after startup or `update_entries` and requiring two consecutive rounds thereafter — so loopback or scheduling
-jitter cannot reset backoff or churn sockets, and stay within the configured `[url, ...entries]` ceiling.
+Alternate relay-entrance probes (`ActiveRelayActor::start_entry_probes`) back off exponentially from 30 s up to
+30 min (`30 -> 60 -> ... -> 960 -> 1800` s, each stable delay above 30 s shortened by up to 10% of random jitter)
+whenever a round finds no candidate. A round right after start, `update_entries`, a connection failure or a major
+network-change connection check (`ActiveRelayMessage::CheckConnection`) — a new network generation — dials every
+entrance and resets the interval to 30 s; samples of a round begun before that are dropped. Later rounds take the current
+entrance's round trip from one ping of the live connection (`ActiveRelayMessage::MeasureCurrent`) and dial only the
+others (one alternate: 2 authenticated probe connections per round become 1), dialing the current one too when the live
+connection gives no sample within 5 s. A round finding a candidate asks for one more 30 s later that measures only the
+current entrance and the candidate, both on fresh probe connections (a live ping queues behind the connection's own
+traffic, so only a probe is compared with a probe before switching), without resetting the backoff; switching resets it. While the current entrance
+answers within 10 ms no alternate can win, so a round dials an alternate only once its last sample is 30 min old; a
+round replaces only the samples of the entrances it measured. Probes keep ephemeral identities, require an alternate
+entrance to be strictly more than 20% faster and at least 10 ms faster (`ENTRY_MIN_GAIN`) — switching immediately on
+the first comparison after startup or `update_entries` and requiring two consecutive rounds thereafter — and stay
+within the configured `[url, ...entries]` ceiling. A failed connection dials at once an entrance not yet tried in that
+fault cycle (the failures since it was last established): the measured ones fastest first, then the configured ones in
+order after the current one, so an endpoint without any sample still leaves an unreachable canonical URL for an
+explicit entrance; once every one was tried the reconnect backoff applies. A fault cycle asks for one probe round, not
+one per failed dial. `RelayConfig::without_entry_probes` turns the periodic probes off for a relay (keepers and probes
+of still.fail's mesh) while keeping that failover.
 
 Per-remote disabled relay addresses (`Endpoint::set_disabled_relays`, `ConnectOptions::with_disabled_relays`) are
 shelved inside `RemotePathState` instead of erased: while disabled, no further datagrams are handed to relay transports

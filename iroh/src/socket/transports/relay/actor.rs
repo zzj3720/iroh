@@ -101,8 +101,22 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Recheck alternate entrances to one relay without registering the endpoint's key on it twice.
 const ENTRY_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 
-/// ember: ceiling for adaptive entry-probe backoff while the current entrance stays optimal.
-const ENTRY_PROBE_INTERVAL_MAX: Duration = Duration::from_secs(5 * 60);
+/// ember: ceiling for adaptive entry-probe backoff while the current entrance stays optimal. Stable rounds above
+/// `ENTRY_PROBE_INTERVAL` are shortened by a random fraction of at most 1/`ENTRY_PROBE_JITTER_DIVISOR`, so endpoints
+/// started together do not keep probing in step, and never wait longer than this ceiling.
+const ENTRY_PROBE_INTERVAL_MAX: Duration = Duration::from_secs(30 * 60);
+
+/// ember: see [`ENTRY_PROBE_INTERVAL_MAX`].
+const ENTRY_PROBE_JITTER_DIVISOR: u32 = 10;
+
+/// ember: how long a periodic probe round waits for the live connection's own ping/pong before it measures the
+/// current entrance with an authenticated probe connection instead.
+const ENTRY_CURRENT_RTT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// ember: while the current entrance answers in less than `ENTRY_MIN_GAIN` no alternate can win a comparison, so a
+/// round dials an alternate only once its last probe is at least this old; samples kept for failover
+/// (`ActiveRelayActor::last_samples`) are dropped at twice this age.
+const ENTRY_SAMPLE_MAX_AGE: Duration = ENTRY_PROBE_INTERVAL_MAX;
 
 /// ember: minimum absolute RTT reduction required before considering an alternate entrance (`choose_entry`),
 /// preventing sub-millisecond loopback timer jitter or routine Wi-Fi/worker scheduling noise from creating
@@ -173,7 +187,19 @@ struct ActiveRelayActor {
     entries: Vec<RelayUrl>,
     candidate: Option<(RelayUrl, u8)>,
     has_compared: bool,
-    last_samples: Vec<(RelayUrl, Duration)>,
+    /// ember: the last sample of each entrance and when it was taken. A round replaces the samples of the entrances
+    /// it measured (one that did not answer loses its sample) and keeps the others up to `2 * ENTRY_SAMPLE_MAX_AGE`.
+    last_samples: Vec<(RelayUrl, Duration, Instant)>,
+    /// ember: whether entrances are compared periodically (`RelayConfig::entry_probes`). Without it, a failed
+    /// connection still moves on to the next configured entrance (`fallback_order`).
+    entry_probes: bool,
+    /// ember: whether stable probe delays get [`ENTRY_PROBE_JITTER_DIVISOR`] jitter (off in schedule tests).
+    probe_jitter: bool,
+    /// ember: whether the current fault cycle (failures since the connection was last established) already asked
+    /// for a probe round; one is enough while the dial keeps failing.
+    fault_probed: bool,
+    /// ember: the entrances dialed in the current fault cycle; an untried one is dialed at once, without backoff.
+    fault_tried: Vec<RelayUrl>,
     /// ember: sleep duration after the next stable entry-probe round (`ENTRY_PROBE_INTERVAL`..=`ENTRY_PROBE_INTERVAL_MAX`).
     probe_interval: Duration,
     /// ember: bumped on `update_entries` so stale samples from an aborted probe loop are ignored.
@@ -184,6 +210,12 @@ struct ActiveRelayActor {
     _entry_probes: Option<AbortOnDropHandle<()>>,
     #[cfg(test)]
     fixed_probe_rtts: Arc<BTreeMap<RelayUrl, Duration>>,
+    /// ember: answers `MeasureCurrent` with none, as a connection that does not answer the ping in time.
+    #[cfg(test)]
+    live_rtt_off: Arc<AtomicBool>,
+    /// ember: added to the live connection's round trip, as its ping queued behind traffic.
+    #[cfg(test)]
+    live_rtt_extra_ms: Arc<std::sync::atomic::AtomicU64>,
     /// ember: whether the relay's UDP way is asked for, read at each dial.
     udp: Arc<AtomicBool>,
     /// Whether or not this is the home relay server.
@@ -243,6 +275,9 @@ enum ActiveRelayMessage {
     /// stillfail: the relay's config was inserted again with another `auth_token` (a token renewed): every dial from
     /// now on presents it. A connection already up is kept; the relay checked the token it came with.
     UpdateAuthToken(Option<String>),
+    /// ember: the round trip of the live connection, measured with one ping of its own, and the entrance it uses;
+    /// none while not connected. Asked by periodic probe rounds instead of dialing the current entrance again.
+    MeasureCurrent(oneshot::Sender<Option<(RelayUrl, Duration)>>),
     #[cfg(test)]
     GetLocalAddr(oneshot::Sender<Option<SocketAddr>>),
     #[cfg(test)]
@@ -274,6 +309,8 @@ struct ActiveRelayActorOptions {
     relay_datagrams_recv: mpsc::Sender<RelayRecvDatagram>,
     connection_opts: RelayConnectionOptions,
     entries: Vec<RelayUrl>,
+    /// ember: `RelayConfig::entry_probes`.
+    entry_probes: bool,
     stop_token: CancellationToken,
     metrics: Arc<SocketMetrics>,
     my_relay: HomeRelayWatch,
@@ -362,7 +399,17 @@ fn probe_token(owner: &SecretKey, token: String, probe: EndpointId) -> Option<St
 struct EntryProbeRound {
     entries_gen: u64,
     round_epoch: u64,
-    delay_tx: oneshot::Sender<Duration>,
+    /// The entrances this round measured, answered or not.
+    attempted: Vec<RelayUrl>,
+    next_tx: oneshot::Sender<NextProbeRound>,
+}
+
+/// ember: what [`ActiveRelayActor::on_entry_samples`] asks of the probe loop next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NextProbeRound {
+    delay: Duration,
+    /// Only these entrances (the current one and a candidate to confirm), else all of them.
+    only: Option<Vec<RelayUrl>>,
 }
 
 /// ember: outcome of [`ActiveRelayActor::sleep_backoff`].
@@ -383,6 +430,7 @@ impl ActiveRelayActor {
             relay_datagrams_recv,
             connection_opts,
             entries,
+            entry_probes,
             stop_token,
             metrics,
             my_relay,
@@ -405,6 +453,10 @@ impl ActiveRelayActor {
             candidate: None,
             has_compared: false,
             last_samples: Vec::new(),
+            entry_probes,
+            probe_jitter: true,
+            fault_probed: false,
+            fault_tried: Vec::new(),
             probe_interval: ENTRY_PROBE_INTERVAL,
             entries_gen: 0,
             probe_epoch: 0,
@@ -412,6 +464,10 @@ impl ActiveRelayActor {
             _entry_probes: None,
             #[cfg(test)]
             fixed_probe_rtts: Default::default(),
+            #[cfg(test)]
+            live_rtt_off: Default::default(),
+            #[cfg(test)]
+            live_rtt_extra_ms: Default::default(),
             udp,
             is_home_relay: false,
             inactive_deadline,
@@ -474,9 +530,19 @@ impl ActiveRelayActor {
 
     /// Compare entrances using short-lived, distinct identities. A probe using our endpoint's identity would make the
     /// relay deactivate its live connection, even though the entrance and the relay have different URLs.
+    ///
+    /// ember: a round right after start, `update_entries` or `trigger_probe_now` (a new network generation) dials
+    /// every entrance. Later discovery rounds take the current entrance's round trip from the live connection
+    /// (`ActiveRelayMessage::MeasureCurrent`) and dial only the others, falling back to dialing it when that gives
+    /// none. A round that can switch entrances compares like with like: the round confirming a candidate dials both
+    /// the current entrance and the candidate on fresh probe connections, since a live ping queues behind the
+    /// connection's own traffic and would make a loaded current entrance look slower than an idle probe (the first
+    /// comparison, after start or `update_entries`, is a new generation and probes every entrance anyway). While the
+    /// current entrance answers within `ENTRY_MIN_GAIN`, an alternate is dialed only once its last probe is
+    /// `ENTRY_SAMPLE_MAX_AGE` old.
     fn start_entry_probes(&mut self, sender: mpsc::Sender<ActiveRelayMessage>) {
         self._entry_probes = None;
-        if self.entries.is_empty() {
+        if self.entries.is_empty() || !self.entry_probes {
             return;
         }
         let mut urls = vec![self.url.clone()];
@@ -490,10 +556,50 @@ impl ActiveRelayActor {
         let mut probe_now_rx = self.probe_now_tx.subscribe();
         #[cfg(test)]
         let fixed_probe_rtts = self.fixed_probe_rtts.clone();
+        #[cfg(test)]
+        let live_rtt_extra_ms = self.live_rtt_extra_ms.clone();
         self._entry_probes = Some(AbortOnDropHandle::new(task::spawn(async move {
+            let mut last_epoch: Option<u64> = None;
+            let mut only: Option<Vec<RelayUrl>> = None;
+            let mut probed_at: BTreeMap<RelayUrl, Instant> = BTreeMap::new();
             loop {
                 let round_epoch = *probe_now_rx.borrow_and_update();
-                let attempts = urls.iter().cloned().map(|url| {
+                let new_generation = last_epoch != Some(round_epoch);
+                last_epoch = Some(round_epoch);
+                let confirm = only.take().filter(|_| !new_generation);
+                let full = confirm.is_none();
+                let targets = confirm.unwrap_or_else(|| urls.clone());
+                let current = if new_generation || !full {
+                    None
+                } else {
+                    Self::measure_current(&sender)
+                        .await
+                        .filter(|(url, _)| targets.contains(url))
+                };
+                #[cfg(test)]
+                let current = current.map(|(url, rtt)| {
+                    let rtt = fixed_probe_rtts.get(&url).copied().unwrap_or(rtt)
+                        + Duration::from_millis(live_rtt_extra_ms.load(Ordering::Relaxed));
+                    (url, rtt)
+                });
+                let quiet =
+                    full && current.as_ref().is_some_and(|(_, rtt)| *rtt < ENTRY_MIN_GAIN);
+                let now = Instant::now();
+                let dial: Vec<RelayUrl> = targets
+                    .iter()
+                    .filter(|url| current.as_ref().is_none_or(|(cur, _)| cur != *url))
+                    .filter(|url| {
+                        !quiet
+                            || probed_at
+                                .get(*url)
+                                .is_none_or(|at| now.duration_since(*at) >= ENTRY_SAMPLE_MAX_AGE)
+                    })
+                    .cloned()
+                    .collect();
+                for url in &dial {
+                    probed_at.insert(url.clone(), now);
+                }
+                let attempts = dial.iter().cloned().map(|url| {
                     let opts = opts.clone();
                     #[cfg(test)]
                     let fixed_rtt = fixed_probe_rtts.get(&url).copied();
@@ -513,11 +619,17 @@ impl ActiveRelayActor {
                         samples.push(sample);
                     }
                 }
-                let (delay_tx, delay_rx) = oneshot::channel();
+                let mut attempted = dial;
+                if let Some((url, rtt)) = current {
+                    attempted.push(url.clone());
+                    samples.push((url, rtt));
+                }
+                let (next_tx, next_rx) = oneshot::channel();
                 let round = EntryProbeRound {
                     entries_gen,
                     round_epoch,
-                    delay_tx,
+                    attempted,
+                    next_tx,
                 };
                 if sender
                     .send(ActiveRelayMessage::EntrySamples(samples, Some(round)))
@@ -526,11 +638,12 @@ impl ActiveRelayActor {
                 {
                     break;
                 }
-                let Ok(delay) = delay_rx.await else {
+                let Ok(next) = next_rx.await else {
                     break;
                 };
+                only = next.only;
                 tokio::select! {
-                    _ = time::sleep(delay) => {},
+                    _ = time::sleep(next.delay) => {},
                     res = probe_now_rx.changed() => {
                         if res.is_err() {
                             break;
@@ -539,6 +652,22 @@ impl ActiveRelayActor {
                 }
             }
         })));
+    }
+
+    /// ember: the live connection's round trip ([`ActiveRelayMessage::MeasureCurrent`]), none when it is not
+    /// connected or does not answer within `ENTRY_CURRENT_RTT_TIMEOUT`.
+    async fn measure_current(
+        sender: &mpsc::Sender<ActiveRelayMessage>,
+    ) -> Option<(RelayUrl, Duration)> {
+        let (tx, rx) = oneshot::channel();
+        sender
+            .send(ActiveRelayMessage::MeasureCurrent(tx))
+            .await
+            .ok()?;
+        time::timeout(ENTRY_CURRENT_RTT_TIMEOUT, rx)
+            .await
+            .ok()?
+            .ok()?
     }
 
     async fn probe_entry(
@@ -641,15 +770,18 @@ impl ActiveRelayActor {
         self.probe_now_tx.send_replace(self.probe_epoch);
     }
 
-    /// ember: applies one round of entrance probe samples and answers how long the probe loop should sleep next.
+    /// ember: applies one round of entrance probe samples and answers what the probe loop should do next.
     ///
-    /// Stale samples from a loop replaced by `update_entries` are ignored. When no candidate is under observation and
-    /// no entrance switch occurs, the sleep doubles up to `ENTRY_PROBE_INTERVAL_MAX`; any candidate, switch,
-    /// `update_entries`, or `trigger_probe_now` resets the interval to `ENTRY_PROBE_INTERVAL`.
+    /// Stale samples from a loop replaced by `update_entries` are ignored, and so are those of a round begun before
+    /// `trigger_probe_now` (an older network generation): the round it asked for follows at once. A round that finds
+    /// a candidate asks for one more round `ENTRY_PROBE_INTERVAL` later that measures only the current entrance and
+    /// the candidate, leaving the backoff where it was. When no candidate is under observation and no entrance switch
+    /// occurs, the sleep doubles up to `ENTRY_PROBE_INTERVAL_MAX` (with jitter); a switch, `update_entries`, or
+    /// `trigger_probe_now` resets the interval to `ENTRY_PROBE_INTERVAL`.
     fn on_entry_samples(
         &mut self,
         samples: Vec<(RelayUrl, Duration)>,
-        round: Option<EntryProbeRound>,
+        mut round: Option<EntryProbeRound>,
         allow_choose: bool,
     ) -> Option<RelayUrl> {
         if let Some(ref r) = round
@@ -657,33 +789,106 @@ impl ActiveRelayActor {
         {
             return None;
         }
-        self.last_samples = samples.clone();
+        if let Some(r) = round.take_if(|r| r.round_epoch != self.probe_epoch) {
+            let _ = r.next_tx.send(NextProbeRound {
+                delay: ENTRY_PROBE_INTERVAL,
+                only: None,
+            });
+            return None;
+        }
+        let attempted: Vec<RelayUrl> = match &round {
+            Some(r) => r.attempted.clone(),
+            None => samples.iter().map(|(url, _)| url.clone()).collect(),
+        };
+        let now = Instant::now();
+        let url = self.url.clone();
+        let entries = self.entries.clone();
+        self.last_samples.retain(|(sampled, _, at)| {
+            !attempted.contains(sampled)
+                && now.duration_since(*at) <= ENTRY_SAMPLE_MAX_AGE * 2
+                && (*sampled == url || entries.contains(sampled))
+        });
+        self.last_samples
+            .extend(samples.iter().map(|(url, rtt)| (url.clone(), *rtt, now)));
         let chosen = if allow_choose {
             self.choose_entry(&samples)
         } else {
             None
         };
-        let reset = !allow_choose
-            || chosen.is_some()
-            || self.candidate.is_some()
-            || round
-                .as_ref()
-                .is_some_and(|r| r.round_epoch != self.probe_epoch);
-        let delay = if reset {
+        let next = if !allow_choose || chosen.is_some() {
             self.probe_interval = ENTRY_PROBE_INTERVAL;
-            ENTRY_PROBE_INTERVAL
+            NextProbeRound {
+                delay: ENTRY_PROBE_INTERVAL,
+                only: None,
+            }
+        } else if let Some((candidate, _)) = &self.candidate {
+            NextProbeRound {
+                delay: ENTRY_PROBE_INTERVAL,
+                only: Some(vec![self.access.clone(), candidate.clone()]),
+            }
         } else {
-            let delay = self.probe_interval;
+            let delay = self.jitter(self.probe_interval);
             self.probe_interval = self
                 .probe_interval
                 .saturating_mul(2)
                 .min(ENTRY_PROBE_INTERVAL_MAX);
-            delay
+            NextProbeRound { delay, only: None }
         };
         if let Some(r) = round {
-            let _ = r.delay_tx.send(delay);
+            let _ = r.next_tx.send(next);
         }
         chosen
+    }
+
+    /// ember: `delay` shortened by a random fraction of at most 1/`ENTRY_PROBE_JITTER_DIVISOR` when above
+    /// `ENTRY_PROBE_INTERVAL`, so it stays within `[0.9 * delay, delay]`.
+    fn jitter(&self, delay: Duration) -> Duration {
+        if !self.probe_jitter || delay <= ENTRY_PROBE_INTERVAL {
+            return delay;
+        }
+        let spread = delay / ENTRY_PROBE_JITTER_DIVISOR;
+        delay - spread.mul_f64(rand::random::<f64>())
+    }
+
+    /// ember: where a failed connection goes next: the alternates measured (fastest first), then the configured
+    /// entrances in order after the current one. Without any sample (entrance probes off, or none answered yet), a
+    /// canonical URL that does not answer is thereby left for an explicit entrance.
+    fn fallback_order(&self) -> Vec<RelayUrl> {
+        let now = Instant::now();
+        let allowed = |url: &RelayUrl| *url == self.url || self.entries.contains(url);
+        let mut measured: Vec<&(RelayUrl, Duration, Instant)> = self
+            .last_samples
+            .iter()
+            .filter(|(url, _, at)| {
+                *url != self.access
+                    && allowed(url)
+                    && now.duration_since(*at) <= ENTRY_SAMPLE_MAX_AGE * 2
+            })
+            .collect();
+        measured.sort_by_key(|(_, rtt, _)| *rtt);
+        let mut order: Vec<RelayUrl> = Vec::new();
+        for (url, _, _) in measured {
+            if !order.contains(url) {
+                order.push(url.clone());
+            }
+        }
+        let mut all = vec![self.url.clone()];
+        for entry in &self.entries {
+            if !all.contains(entry) {
+                all.push(entry.clone());
+            }
+        }
+        let start = all
+            .iter()
+            .position(|url| *url == self.access)
+            .map_or(0, |i| i + 1);
+        for i in 0..all.len() {
+            let url = &all[(start + i) % all.len()];
+            if *url != self.access && !order.contains(url) {
+                order.push(url.clone());
+            }
+        }
+        order
     }
 
     fn update_entries(
@@ -697,7 +902,9 @@ impl ActiveRelayActor {
         self.probe_interval = ENTRY_PROBE_INTERVAL;
         self.entries_gen = self.entries_gen.wrapping_add(1);
         self.last_samples
-            .retain(|(url, _)| *url == self.url || self.entries.contains(url));
+            .retain(|(url, _, _)| *url == self.url || self.entries.contains(url));
+        self.fault_tried
+            .retain(|url| *url == self.url || self.entries.contains(url));
         self.start_entry_probes(sender);
         self.access != self.url && !self.entries.contains(&self.access)
     }
@@ -720,28 +927,47 @@ impl ActiveRelayActor {
             let last_error = Some(Arc::new(AnyError::from(err)));
             self.my_relay
                 .set_status(&self.url, RelayConnectionState::Disconnected { last_error });
-            // A dead entrance should not hold the connection until the next periodic measurement. Try an entrance
-            // that answered the last measurement and start a fresh comparison in case the network has changed.
-            // On an intentional reconnect (`wake(true)` / `set_relay_udp`), keep the current entrance unless it
-            // was removed from `entries`.
+            // ember: a failure after an established connection (or an asked-for reconnect) starts a new fault cycle.
+            if was_established || is_reconnect {
+                self.fault_probed = false;
+                self.fault_tried.clear();
+            }
+            if !self.fault_tried.contains(&self.access) {
+                self.fault_tried.push(self.access.clone());
+            }
+            // A dead entrance should not hold the connection until the next periodic measurement. Dial at once an
+            // entrance not yet tried in this fault cycle, the fastest measured first, then the configured ones in
+            // order (`fallback_order`); once every one was tried, start over after the backoff. On an intentional
+            // reconnect (`wake(true)` / `set_relay_udp`), keep the current entrance unless it was removed from
+            // `entries`.
+            let mut untried_alternate = false;
             let alternate = if self.access != self.url && !self.entries.contains(&self.access) {
                 Some(self.url.clone())
             } else if is_reconnect {
                 None
             } else {
-                self.last_samples
-                    .iter()
-                    .filter(|(url, _)| {
-                        *url != self.access && (*url == self.url || self.entries.contains(url))
-                    })
-                    .min_by_key(|(_, rtt)| *rtt)
-                    .map(|(url, _)| url.clone())
+                let order = self.fallback_order();
+                match order.iter().find(|url| !self.fault_tried.contains(*url)) {
+                    Some(url) => {
+                        untried_alternate = true;
+                        Some(url.clone())
+                    }
+                    None => {
+                        self.fault_tried.clear();
+                        self.fault_tried.push(self.access.clone());
+                        order.into_iter().next()
+                    }
+                }
             };
             if let Some(access) = alternate {
                 self.set_access(access);
             }
-            self.trigger_probe_now();
-            if !was_established && !is_reconnect {
+            // ember: one fresh comparison per fault cycle, not one per failed dial while backing off.
+            if !self.fault_probed {
+                self.fault_probed = true;
+                self.trigger_probe_now();
+            }
+            if !was_established && !is_reconnect && !untried_alternate {
                 // If dialing failed, or if the relay connection failed before we received a pong,
                 // we wait an exponentially increasing time until we attempt to reconnect again.
                 let Some(delay) = backoff.next() else {
@@ -756,12 +982,13 @@ impl ActiveRelayActor {
                         backoff = Self::build_backoff();
                     }
                 }
-            } else {
+            } else if was_established || is_reconnect {
                 // If the relay connection remained established long enough so that we received a pong
                 // from the relay server (or reconnect was explicitly requested), reset the backoff
                 // and attempt to reconnect immediately.
                 backoff = Self::build_backoff();
             }
+            // ember: else an entrance untried in this fault cycle is dialed at once, the backoff left as it was.
         }
         debug!("exiting");
     }
@@ -827,6 +1054,9 @@ impl ActiveRelayActor {
                             if self.set_auth_token(token) {
                                 return BackoffOutcome::Wake;
                             }
+                        }
+                        ActiveRelayMessage::MeasureCurrent(reply) => {
+                            reply.send(None).ok();
                         }
                         #[cfg(test)]
                         ActiveRelayMessage::GetLocalAddr(sender) => {
@@ -1022,6 +1252,9 @@ impl ActiveRelayActor {
                                 dialing_fut.set(self.dial_relay());
                             }
                         }
+                        ActiveRelayMessage::MeasureCurrent(reply) => {
+                            reply.send(None).ok();
+                        }
                         #[cfg(test)]
                         ActiveRelayMessage::GetLocalAddr(sender) => {
                             sender.send(None).ok();
@@ -1107,6 +1340,7 @@ impl ActiveRelayActor {
             pong_pending: None,
             established: false,
             same_endpoint_id_connected: false,
+            measure: None,
             #[cfg(test)]
             test_pong: None,
         };
@@ -1190,6 +1424,33 @@ impl ActiveRelayActor {
                         ActiveRelayMessage::Reconnect => break Err(e!(RunError::Reconnect)),
                         ActiveRelayMessage::UpdateAuthToken(token) => {
                             self.set_auth_token(token);
+                        }
+                        #[cfg(test)]
+                        ActiveRelayMessage::MeasureCurrent(reply)
+                            if self.live_rtt_off.load(Ordering::Relaxed) =>
+                        {
+                            reply.send(None).ok();
+                        }
+                        ActiveRelayMessage::MeasureCurrent(reply) => {
+                            // A ping unanswered past `ENTRY_CURRENT_RTT_TIMEOUT` (its asker gave up) is dropped
+                            // with its replies, and a new one sent.
+                            if let Some(measure) = state
+                                .measure
+                                .as_mut()
+                                .filter(|m| m.sent_at.elapsed() < ENTRY_CURRENT_RTT_TIMEOUT)
+                            {
+                                measure.replies.push(reply);
+                            } else {
+                                let data: [u8; 8] = rand::random();
+                                state.measure = Some(CurrentRttMeasure {
+                                    data,
+                                    sent_at: Instant::now(),
+                                    access: self.access.clone(),
+                                    replies: vec![reply],
+                                });
+                                let fut = client_sink.send(ClientToRelayMsg::Ping(data));
+                                self.run_sending(fut, &mut state, &mut client_stream).await?;
+                            }
                         }
                         ActiveRelayMessage::CheckConnection { local_ips } => {
                             match client_stream.local_addr() {
@@ -1394,6 +1655,14 @@ impl ActiveRelayActor {
             }
             RelayToClientMsg::Ping(data) => state.pong_pending = Some(data),
             RelayToClientMsg::Pong(data) => {
+                if state.measure.as_ref().is_some_and(|m| m.data == data)
+                    && let Some(measure) = state.measure.take()
+                {
+                    let rtt = measure.sent_at.elapsed();
+                    for reply in measure.replies {
+                        reply.send(Some((measure.access.clone(), rtt))).ok();
+                    }
+                }
                 #[cfg(test)]
                 {
                     if let Some((expected_data, sender)) = state.test_pong.take() {
@@ -1539,8 +1808,20 @@ struct ConnectedRelayState {
     /// (`Status::SameEndpointIdConnected`), until it said `Healthy`. Kept here as well as in the home relay status,
     /// which takes it only while this relay is home: one that becomes home later says it then (`SetHomeRelay`).
     same_endpoint_id_connected: bool,
+    /// ember: a ping of this connection's own measuring its round trip for entrance probes
+    /// (`ActiveRelayMessage::MeasureCurrent`), apart from the health pings of `ping_tracker`.
+    measure: Option<CurrentRttMeasure>,
     #[cfg(test)]
     test_pong: Option<([u8; 8], oneshot::Sender<()>)>,
+}
+
+/// ember: see [`ConnectedRelayState::measure`].
+#[derive(Debug)]
+struct CurrentRttMeasure {
+    data: [u8; 8],
+    sent_at: Instant,
+    access: RelayUrl,
+    replies: Vec<oneshot::Sender<Option<(RelayUrl, Duration)>>>,
 }
 
 impl ConnectedRelayState {
@@ -2178,6 +2459,7 @@ impl RelayActor {
 
         let relay_config = self.config.relay_map.get(&url);
         let auth_token = relay_config.as_ref().and_then(|cfg| cfg.auth_token.clone());
+        let entry_probes = relay_config.as_ref().is_none_or(|cfg| cfg.entry_probes);
         let entries = match &self.entry_overrides {
             Some(overrides) => overrides.get(&url).cloned().unwrap_or_default(),
             None => relay_config
@@ -2210,6 +2492,7 @@ impl RelayActor {
             relay_datagrams_recv: self.relay_datagram_recv_queue.clone(),
             connection_opts,
             entries,
+            entry_probes,
             stop_token: stop.clone(),
             metrics: self.config.metrics.clone(),
             my_relay: self.config.my_relay.clone(),
@@ -2509,6 +2792,7 @@ mod tests {
         let opts = ActiveRelayActorOptions {
             url,
             entries: Vec::new(),
+            entry_probes: true,
             endpoints_present: Default::default(),
             inbox: inbox_rx,
             relay_datagrams_send,
@@ -2638,6 +2922,7 @@ mod tests {
         let mut actor = ActiveRelayActor::new(ActiveRelayActorOptions {
             url: relay.clone(),
             entries: vec![entry.clone()],
+            entry_probes: true,
             endpoints_present: Default::default(),
             inbox,
             relay_datagrams_send,
@@ -2714,6 +2999,7 @@ mod tests {
         let opts = ActiveRelayActorOptions {
             url: relay.clone(),
             entries: vec![entry.clone()],
+            entry_probes: true,
             endpoints_present: Default::default(),
             inbox: inbox_rx,
             relay_datagrams_send: send_rx,
@@ -3313,6 +3599,7 @@ mod tests {
         let mut actor = ActiveRelayActor::new(ActiveRelayActorOptions {
             url: "http://127.0.0.1:1".parse().unwrap(),
             entries: Vec::new(),
+            entry_probes: true,
             endpoints_present: Default::default(),
             inbox,
             relay_datagrams_send,
@@ -3438,6 +3725,7 @@ mod tests {
         let mut actor = ActiveRelayActor::new(ActiveRelayActorOptions {
             url: "http://127.0.0.1:1".parse().unwrap(),
             entries: Vec::new(),
+            entry_probes: true,
             endpoints_present: endpoints_present.clone(),
             inbox,
             relay_datagrams_send,
@@ -3463,6 +3751,7 @@ mod tests {
             pong_pending: None,
             established: false,
             same_endpoint_id_connected: false,
+            measure: None,
             test_pong: None,
         };
         let (a, b) = (SecretKey::generate().public(), SecretKey::generate().public());
@@ -3750,11 +4039,32 @@ mod tests {
         send_tx: mpsc::Sender<RelaySendItem>,
         recv_rx: mpsc::Receiver<RelayRecvDatagram>,
         watch: HomeRelayWatch,
+        live_rtt_off: Arc<AtomicBool>,
+        live_rtt_extra_ms: Arc<std::sync::atomic::AtomicU64>,
         cancel: CancellationToken,
         _actor: AbortOnDropHandle<()>,
     }
 
+    /// ember: one periodic round with the current entrance measured on the live connection: only the other
+    /// entrance is dialed.
+    const PERIODIC: (usize, usize) = (0, 1);
+    /// ember: a round of a new network generation (start, `trigger_probe_now`, `update_entries`), or one without a
+    /// live sample: both entrances are dialed.
+    const FULL: (usize, usize) = (1, 1);
+    /// ember: the stable backoff (`ENTRY_PROBE_INTERVAL` doubling up to `ENTRY_PROBE_INTERVAL_MAX`, no jitter).
+    const SCHEDULE: [(u64, u64); 8] = [
+        (30, 30),
+        (60, 90),
+        (120, 210),
+        (240, 450),
+        (480, 930),
+        (960, 1890),
+        (1800, 3690),
+        (1800, 5490),
+    ];
+
     impl EntryProbeRig {
+        /// `relay_delay_ms` is kept at or above `ENTRY_MIN_GAIN`, so periodic rounds measure the alternate.
         async fn start(relay_delay_ms: u64, entry_delay_ms: u64) -> Result<Self> {
             Self::start_inner(relay_delay_ms, entry_delay_ms, None).await
         }
@@ -3786,21 +4096,12 @@ mod tests {
             let opts = ActiveRelayActorOptions {
                 url: relay.url.clone(),
                 entries: vec![entry.url.clone()],
+                entry_probes: true,
                 endpoints_present: Default::default(),
                 inbox: inbox_rx,
                 relay_datagrams_send: send_rx,
                 relay_datagrams_recv: recv_tx,
-                connection_opts: RelayConnectionOptions {
-                    secret_key: SecretKey::generate(),
-                    dns_resolver: DnsResolver::new(),
-                    proxy_url: None,
-                    prefer_ipv6: Arc::new(AtomicBool::new(false)),
-                    tls_config: CaTlsConfig::insecure_skip_verify()
-                        .client_config(default_provider())
-                        .expect("infallible"),
-                    auth_token: None,
-                    udp: Default::default(),
-                },
+                connection_opts: test_connection_opts(),
                 stop_token: cancel.clone(),
                 metrics: Default::default(),
                 my_relay: watch.clone(),
@@ -3810,6 +4111,9 @@ mod tests {
                 .await
                 .std_context("set home relay")?;
             let mut actor = ActiveRelayActor::new(opts);
+            actor.probe_jitter = false;
+            let live_rtt_off = actor.live_rtt_off.clone();
+            let live_rtt_extra_ms = actor.live_rtt_extra_ms.clone();
             if let Some((relay_rtt, entry_rtt)) = fixed_rtts {
                 actor.fixed_probe_rtts = Arc::new(std::collections::BTreeMap::from([
                     (relay.url.clone(), relay_rtt),
@@ -3852,6 +4156,8 @@ mod tests {
                 send_tx,
                 recv_rx,
                 watch,
+                live_rtt_off,
+                live_rtt_extra_ms,
                 cancel,
                 _actor: actor_task,
             };
@@ -3897,20 +4203,21 @@ mod tests {
             Ok(())
         }
 
-        async fn advance_expect_round(&self, dt: Duration, ctx: &str) -> Result {
+        /// Advances `dt` and waits for a round dialing `(relay, entry)` probe connections, each closed again.
+        async fn advance_expect(&self, dt: Duration, dials: (usize, usize), ctx: &str) -> Result {
             let (r_acc, r_cls) = (self.relay.accepted(), self.relay.closed());
             let (e_acc, e_cls) = (self.entry.accepted(), self.entry.closed());
             Self::advance_clock(dt).await;
             wait_for_cond(
                 &self.relay.changed,
-                || self.relay.accepted() == r_acc + 1 && self.relay.closed() == r_cls + 1,
+                || self.relay.accepted() == r_acc + dials.0 && self.relay.closed() == r_cls + dials.0,
                 "relay probe round",
             )
             .await
             .std_context(ctx)?;
             wait_for_cond(
                 &self.entry.changed,
-                || self.entry.accepted() == e_acc + 1 && self.entry.closed() == e_cls + 1,
+                || self.entry.accepted() == e_acc + dials.1 && self.entry.closed() == e_cls + dials.1,
                 "entry probe round",
             )
             .await
@@ -3918,53 +4225,83 @@ mod tests {
             self.sync_actor().await?;
             assert_eq!(
                 (self.relay.accepted() - r_acc, self.entry.accepted() - e_acc),
-                (1, 1),
-                "expected exactly 2 probe connections (1 relay + 1 entry) at {ctx}"
+                dials,
+                "probe connections (relay, entry) at {ctx}"
             );
             Ok(())
         }
 
-        async fn back_off_to_max(&self) -> Result {
-            for (gap_secs, total_secs) in [(30u64, 30u64), (60, 90), (120, 210), (240, 450)] {
+        /// Steps through the schedule's first `rounds` rounds, each dialing `dials`.
+        async fn follow_schedule(&self, rounds: usize, dials: (usize, usize), offset: u64) -> Result {
+            for (gap_secs, total_secs) in SCHEDULE.iter().take(rounds) {
+                let total_secs = total_secs + offset;
                 self.assert_silent_for(
                     Duration::from_secs(gap_secs - 2),
-                    &format!("before {total_secs}s"),
+                    &format!("before t={total_secs}s"),
                 )
                 .await?;
-                self.advance_expect_round(Duration::from_secs(2), &format!("t={total_secs}s"))
+                self.advance_expect(Duration::from_secs(2), dials, &format!("t={total_secs}s"))
                     .await?;
             }
             Ok(())
         }
+
+        /// Backs off to the round at t = 450s, the next one 480s later.
+        async fn back_off(&self) -> Result {
+            self.follow_schedule(4, PERIODIC, 0).await
+        }
+
+        fn access(&self) -> Option<RelayUrl> {
+            self.watch.get().map(|s| s.access_url().clone())
+        }
     }
 
+    fn test_connection_opts() -> RelayConnectionOptions {
+        RelayConnectionOptions {
+            secret_key: SecretKey::generate(),
+            dns_resolver: DnsResolver::new(),
+            proxy_url: None,
+            prefer_ipv6: Arc::new(AtomicBool::new(false)),
+            tls_config: CaTlsConfig::insecure_skip_verify()
+                .client_config(default_provider())
+                .expect("infallible"),
+            auth_token: None,
+            udp: Default::default(),
+        }
+    }
+
+    /// ember: with one alternate entrance (U = 2), a periodic round takes the current entrance's round trip from the
+    /// live connection and dials only the alternate (2 -> 1 authenticated probe connections), backing off 30 s -> 30 min.
     #[tokio::test]
     #[traced_test]
     async fn entry_probe_backoff_schedule() -> Result {
-        // Make `relay` consistently faster than `entry` so no candidate is ever observed.
-        let rig = EntryProbeRig::start(0, 25).await?;
-        // Round 0 already ran at t = 0s with 2 probe connections (1 relay + 1 entry).
+        // `relay` (current) consistently faster than `entry`, so no candidate is ever observed.
+        let rig = EntryProbeRig::start(15, 45).await?;
+        // Round 0 (t = 0s, a new generation) dialed both: 1 formal + 1 probe on relay, 1 probe on entry.
         assert_eq!((rig.relay.accepted(), rig.entry.accepted()), (2, 1));
+        rig.follow_schedule(SCHEDULE.len(), PERIODIC, 0).await?;
+        // No more connections to the current entrance than the formal one and round 0's probe.
+        assert_eq!(
+            (rig.relay.accepted(), rig.entry.accepted()),
+            (2, 1 + SCHEDULE.len())
+        );
+        assert_eq!(rig.access(), Some(rig.relay.url.clone()));
+        rig.cancel.cancel();
+        Ok(())
+    }
 
-        // Expected rounds at t = 30, 90, 210, 450, 750, 1050 s (intervals: 30 -> 60 -> 120 -> 240 -> 300 -> 300).
-        for (gap_secs, total_secs) in [
-            (30u64, 30u64),
-            (60, 90),
-            (120, 210),
-            (240, 450),
-            (300, 750),
-            (300, 1050),
-        ] {
-            rig.assert_silent_for(
-                Duration::from_secs(gap_secs - 2),
-                &format!("t={}s (before {total_secs}s)", total_secs - 2),
-            )
-            .await?;
-            rig.advance_expect_round(Duration::from_secs(2), &format!("t={total_secs}s"))
-                .await?;
-        }
-        // 1 formal connection + 7 probe rounds * 2 connections = 15 total (8 on relay, 7 on entry).
-        assert_eq!((rig.relay.accepted(), rig.entry.accepted()), (8, 7));
+    /// ember: a periodic round that gets no live round trip (`MeasureCurrent` answered with none) measures the
+    /// current entrance with an authenticated probe connection, as before.
+    #[tokio::test]
+    #[traced_test]
+    async fn entry_probe_without_live_rtt_dials_current_entrance() -> Result {
+        let rig = EntryProbeRig::start(15, 45).await?;
+        rig.live_rtt_off.store(true, std::sync::atomic::Ordering::Relaxed);
+        rig.assert_silent_for(Duration::from_secs(28), "before t=30s").await?;
+        rig.advance_expect(Duration::from_secs(2), FULL, "t=30s without live RTT").await?;
+        rig.live_rtt_off.store(false, std::sync::atomic::Ordering::Relaxed);
+        rig.assert_silent_for(Duration::from_secs(58), "before t=90s").await?;
+        rig.advance_expect(Duration::from_secs(2), PERIODIC, "t=90s with live RTT").await?;
         rig.cancel.cancel();
         Ok(())
     }
@@ -3972,14 +4309,15 @@ mod tests {
     #[tokio::test]
     #[traced_test]
     async fn entry_probe_now_resets_backoff() -> Result {
-        let rig = EntryProbeRig::start(0, 25).await?;
-        rig.back_off_to_max().await?;
+        let rig = EntryProbeRig::start(15, 45).await?;
+        rig.back_off().await?;
 
-        // Backed off to 300s after t = 450s; advance +50s to t = 500s (no probe yet).
-        rig.assert_silent_for(Duration::from_secs(50), "t=500s while backed off to 300s")
+        // Backed off to 480s after t = 450s; advance +50s to t = 500s (no probe yet).
+        rig.assert_silent_for(Duration::from_secs(50), "t=500s while backed off to 480s")
             .await?;
 
-        // 1) Major network change (`CheckConnection` with valid local IP): probes immediately and resets interval to 30s.
+        // 1) Major network change (`CheckConnection` with valid local IP): a full round at once (a new network
+        // generation measures every entrance by probe) and the interval back to 30s.
         let (tx, rx) = oneshot::channel();
         rig.inbox_tx
             .send(ActiveRelayMessage::GetLocalAddr(tx))
@@ -3990,52 +4328,37 @@ mod tests {
             .std_context("recv local addr")?
             .context("missing local addr")?
             .ip();
-        let (r_acc, r_cls) = (rig.relay.accepted(), rig.relay.closed());
-        let (e_acc, e_cls) = (rig.entry.accepted(), rig.entry.closed());
         rig.inbox_tx
             .send(ActiveRelayMessage::CheckConnection {
                 local_ips: vec![local_ip],
             })
             .await
             .std_context("send major network change CheckConnection")?;
-        wait_for_cond(
-            &rig.relay.changed,
-            || rig.relay.accepted() == r_acc + 1 && rig.relay.closed() == r_cls + 1,
-            "immediate relay probe on network change",
-        )
-        .await?;
-        wait_for_cond(
-            &rig.entry.changed,
-            || rig.entry.accepted() == e_acc + 1 && rig.entry.closed() == e_cls + 1,
-            "immediate entry probe on network change",
-        )
-        .await?;
-        rig.sync_actor().await?;
+        rig.advance_expect(Duration::ZERO, FULL, "immediate round on network change")
+            .await?;
 
         // Next round is back to 30s (t = 530s), then doubles to 60s (t = 590s).
         rig.assert_silent_for(Duration::from_secs(28), "before t=530s after probe_now")
             .await?;
-        rig.advance_expect_round(Duration::from_secs(2), "t=530s (30s after probe_now)")
+        rig.advance_expect(Duration::from_secs(2), PERIODIC, "t=530s (30s after probe_now)")
             .await?;
         rig.assert_silent_for(Duration::from_secs(58), "before t=590s")
             .await?;
-        rig.advance_expect_round(Duration::from_secs(2), "t=590s")
+        rig.advance_expect(Duration::from_secs(2), PERIODIC, "t=590s")
             .await?;
-
-        // Back off to 300s again (590 + 120 = 710, + 240 = 950 -> next interval is 300s).
         for (gap_secs, label) in [(120u64, "t=710s"), (240, "t=950s")] {
             rig.assert_silent_for(Duration::from_secs(gap_secs - 2), label)
                 .await?;
-            rig.advance_expect_round(Duration::from_secs(2), label)
+            rig.advance_expect(Duration::from_secs(2), PERIODIC, label)
                 .await?;
         }
-        rig.assert_silent_for(Duration::from_secs(50), "t=1000s while backed off to 300s")
+        rig.assert_silent_for(Duration::from_secs(50), "t=1000s while backed off to 480s")
             .await?;
 
         // 2) Connection failure (`CheckConnection` with empty local_ips forces reconnect -> `run` switches to the
-        // measured alternate `entry` and notifies `probe_now`): immediate probe round runs and interval resets to 30s.
-        rig.relay.set_delay_ms(25);
-        rig.entry.set_delay_ms(0);
+        // measured alternate `entry` at once and asks for one probe round): interval resets to 30s.
+        rig.relay.set_delay_ms(45);
+        rig.entry.set_delay_ms(15);
         let (r_acc, r_cls) = (rig.relay.accepted(), rig.relay.closed());
         let (e_acc, e_cls) = (rig.entry.accepted(), rig.entry.closed());
         rig.inbox_tx
@@ -4057,23 +4380,27 @@ mod tests {
         )
         .await?;
         rig.sync_actor().await?;
+        assert_eq!(rig.access(), Some(rig.entry.url.clone()));
+        // Now `entry` is current: periodic rounds dial only `relay`.
         rig.assert_silent_for(Duration::from_secs(28), "before t=1030s after reconnect")
             .await?;
-        rig.advance_expect_round(Duration::from_secs(2), "t=1030s (30s after reconnect)")
+        rig.advance_expect(Duration::from_secs(2), (1, 0), "t=1030s (30s after reconnect)")
             .await?;
         rig.assert_silent_for(Duration::from_secs(58), "before t=1090s")
             .await?;
-        rig.advance_expect_round(Duration::from_secs(2), "t=1090s")
+        rig.advance_expect(Duration::from_secs(2), (1, 0), "t=1090s")
             .await?;
 
         rig.cancel.cancel();
         Ok(())
     }
 
+    /// ember: a candidate found after backing off is confirmed 30 s later by a round probing only the current
+    /// entrance and the candidate (both on probe connections), and then switched to.
     #[tokio::test]
     #[traced_test]
     async fn entry_probe_switches_within_two_30s_rounds_after_backoff() -> Result {
-        let mut rig = EntryProbeRig::start(0, 40).await?;
+        let mut rig = EntryProbeRig::start(15, 60).await?;
         let packet = RelaySendItem {
             remote_endpoint: rig.peer,
             url: rig.relay.url.clone(),
@@ -4081,32 +4408,29 @@ mod tests {
             queued: None,
         };
 
-        // Back off to 300s (t = 450s) while `relay` stays optimal.
-        rig.back_off_to_max().await?;
+        // Back off to 480s (t = 450s) while `relay` stays optimal.
+        rig.back_off().await?;
         send_recv_echo(packet.clone(), &rig.send_tx, &mut rig.recv_rx).await?;
-        assert_eq!(
-            rig.watch.get().as_ref().map(|s| s.access_url()),
-            Some(&rig.relay.url)
-        );
+        assert_eq!(rig.access(), Some(rig.relay.url.clone()));
 
-        // Now `entry` becomes >20% faster than `relay`.
-        rig.relay.set_delay_ms(40);
-        rig.entry.set_delay_ms(0);
+        // Now `entry` becomes >20% and >10ms faster than `relay`.
+        rig.relay.set_delay_ms(60);
+        rig.entry.set_delay_ms(15);
 
-        // First round after backoff fires at t = 750s (+300s): observes `entry` as candidate (count = 1),
-        // does NOT switch yet, and resets interval from 300s back to 30s.
-        rig.assert_silent_for(Duration::from_secs(298), "before t=750s")
+        // First round after backoff fires at t = 930s (+480s): observes `entry` as candidate (count = 1) and does NOT
+        // switch yet.
+        rig.assert_silent_for(Duration::from_secs(478), "before t=930s")
             .await?;
-        rig.advance_expect_round(Duration::from_secs(2), "t=750s candidate round 1")
+        rig.advance_expect(Duration::from_secs(2), PERIODIC, "t=930s candidate round 1")
             .await?;
         assert_eq!(
-            rig.watch.get().as_ref().map(|s| s.access_url()),
-            Some(&rig.relay.url),
+            rig.access(),
+            Some(rig.relay.url.clone()),
             "must require two consecutive rounds before switching"
         );
 
-        // Second round fires 30s later at t = 780s (not 300s!): confirms candidate (count = 2) and switches to `entry`.
-        rig.assert_silent_for(Duration::from_secs(28), "before t=780s candidate round 2")
+        // Confirming round 30s later at t = 960s (not 480s!), probing only the two: switches to `entry`.
+        rig.assert_silent_for(Duration::from_secs(28), "before t=960s candidate round 2")
             .await?;
         let mut updates = rig.watch.watch();
         let (r_acc, r_cls) = (rig.relay.accepted(), rig.relay.closed());
@@ -4119,28 +4443,82 @@ mod tests {
         })
         .await
         .std_context("switched to faster entry on second 30s round")?;
-        // Wait for the probe connections of t=780s and superseded `relay` socket to close (`entry` keeps +1 formal).
+        // `relay` gets its probe and its superseded socket closes; `entry` gets its probe and the handover dial.
         wait_for_cond(
             &rig.relay.changed,
             || rig.relay.accepted() == r_acc + 1 && rig.relay.closed() == r_cls + 2,
-            "relay probe + old socket closed at t=780s",
+            "relay probe + old relay socket closed at t=960s",
         )
         .await?;
         wait_for_cond(
             &rig.entry.changed,
             || rig.entry.accepted() == e_acc + 2 && rig.entry.closed() == e_cls + 1,
-            "entry probe closed + handover dial open at t=780s",
+            "entry probe closed + handover dial open at t=960s",
         )
         .await?;
         rig.sync_actor().await?;
         send_recv_echo(packet, &rig.send_tx, &mut rig.recv_rx).await?;
 
-        // Interval after switch is reset to 30s (next round at t = 810s).
-        rig.assert_silent_for(Duration::from_secs(28), "before t=810s after switch")
+        // Interval after switch is reset to 30s (next round at t = 990s), dialing only `relay` now.
+        rig.assert_silent_for(Duration::from_secs(28), "before t=990s after switch")
             .await?;
-        rig.advance_expect_round(Duration::from_secs(2), "t=810s after switch")
+        rig.advance_expect(Duration::from_secs(2), (1, 0), "t=990s after switch")
             .await?;
 
+        rig.cancel.cancel();
+        Ok(())
+    }
+
+    /// ember: a candidate that the confirming round does not bear out leaves the backoff where it was instead of
+    /// resetting it to 30 s.
+    #[tokio::test]
+    #[traced_test]
+    async fn entry_probe_unconfirmed_candidate_keeps_backoff() -> Result {
+        let rig = EntryProbeRig::start(15, 60).await?;
+        rig.back_off().await?;
+        // Faster for one round only.
+        rig.relay.set_delay_ms(60);
+        rig.entry.set_delay_ms(15);
+        rig.assert_silent_for(Duration::from_secs(478), "before t=930s").await?;
+        rig.advance_expect(Duration::from_secs(2), PERIODIC, "t=930s candidate").await?;
+        rig.relay.set_delay_ms(15);
+        rig.entry.set_delay_ms(60);
+        rig.assert_silent_for(Duration::from_secs(28), "before t=960s").await?;
+        rig.advance_expect(Duration::from_secs(2), FULL, "t=960s not confirmed").await?;
+        assert_eq!(rig.access(), Some(rig.relay.url.clone()));
+        // The backoff goes on where it was (960s, as the round after t = 450s would have: t = 1920s), not 30s.
+        rig.assert_silent_for(Duration::from_secs(958), "before t=1920s").await?;
+        rig.advance_expect(Duration::from_secs(2), PERIODIC, "t=1920s").await?;
+        rig.cancel.cancel();
+        Ok(())
+    }
+
+    /// ember: a live round trip inflated by the connection's own traffic (here +50 ms over probes that measure both
+    /// entrances alike) may raise a candidate, but the confirming round probes both entrances afresh and keeps the
+    /// current one: a loaded connection does not flap between entrances.
+    #[tokio::test]
+    #[traced_test]
+    async fn entry_probe_loaded_live_rtt_does_not_switch() -> Result {
+        let rig =
+            EntryProbeRig::start_with_fixed_rtts(Duration::from_millis(20), Duration::from_millis(20))
+                .await?;
+        rig.live_rtt_extra_ms.store(50, std::sync::atomic::Ordering::Relaxed);
+        let mut t = 0;
+        let mut gap = 30;
+        for cycle in 0..3 {
+            // Discovery round: live 70 ms vs probed 20 ms, a candidate.
+            rig.assert_silent_for(Duration::from_secs(gap - 2), "before discovery").await?;
+            t += gap;
+            rig.advance_expect(Duration::from_secs(2), PERIODIC, &format!("t={t}s discovery {cycle}"))
+                .await?;
+            // Confirming round 30 s later: both probed at 20 ms, no switch.
+            rig.assert_silent_for(Duration::from_secs(28), "before confirm").await?;
+            t += 30;
+            rig.advance_expect(Duration::from_secs(2), FULL, &format!("t={t}s confirm {cycle}"))
+                .await?;
+            assert_eq!(rig.access(), Some(rig.relay.url.clone()), "switched at t={t}s");
+            gap *= 2;
+        }
         rig.cancel.cancel();
         Ok(())
     }
@@ -4148,12 +4526,12 @@ mod tests {
     #[tokio::test]
     #[traced_test]
     async fn entry_probe_update_entries_resets_backoff() -> Result {
-        let rig = EntryProbeRig::start(0, 25).await?;
-        rig.back_off_to_max().await?;
-        rig.assert_silent_for(Duration::from_secs(50), "t=500s while backed off to 300s")
+        let rig = EntryProbeRig::start(15, 45).await?;
+        rig.back_off().await?;
+        rig.assert_silent_for(Duration::from_secs(50), "t=500s while backed off to 480s")
             .await?;
 
-        let entry2 = CountingEntrance::bind(rig.target.clone(), 35).await?;
+        let entry2 = CountingEntrance::bind(rig.target.clone(), 55).await?;
         let (r_acc, r_cls) = (rig.relay.accepted(), rig.relay.closed());
         let (e1_acc, e1_cls) = (rig.entry.accepted(), rig.entry.closed());
 
@@ -4187,7 +4565,7 @@ mod tests {
         .await?;
         rig.sync_actor().await?;
 
-        // Next round occurs 30s later (t = 530s), not 300s later.
+        // Next round occurs 30s later (t = 530s), not 480s later, and dials only the alternates.
         let (r0, e1_0, e2_0) = (rig.relay.accepted(), rig.entry.accepted(), entry2.accepted());
         EntryProbeRig::advance_clock(Duration::from_secs(28)).await;
         rig.sync_actor().await?;
@@ -4209,18 +4587,13 @@ mod tests {
         )
         .await?;
         wait_for_cond(
-            &rig.relay.changed,
-            || rig.relay.accepted() == r0 + 1,
-            "relay probe 30s after update_entries",
-        )
-        .await?;
-        wait_for_cond(
             &rig.entry.changed,
-            || rig.entry.accepted() == e1_0 + 1,
+            || rig.entry.accepted() == e1_0 + 1 && rig.entry.closed() == e1_cls + 2,
             "entry1 probe 30s after update_entries",
         )
         .await?;
         rig.sync_actor().await?;
+        assert_eq!(rig.relay.accepted(), r0, "current entrance measured on the live connection");
 
         // And then backs off to 60s again (silent at +58s, fires at +60s).
         let (r1, e1_1, e2_1) = (rig.relay.accepted(), rig.entry.accepted(), entry2.accepted());
@@ -4247,14 +4620,15 @@ mod tests {
         Ok(())
     }
 
-    /// ember: when the alternate entrance is faster only by sub-10ms noise (even >20% relative on loopback or low-RTT
-    /// links), `choose_entry` neither switches nor records a candidate, so adaptive backoff reaches 300 s and holds it.
+    /// ember: when the current entrance answers within `ENTRY_MIN_GAIN` no alternate can win a comparison
+    /// (sub-10ms noise, even >20% relative, never creates a candidate), so periodic rounds measure the current
+    /// entrance on the live connection only and dial an alternate only once its sample is `ENTRY_SAMPLE_MAX_AGE`
+    /// old; the backoff still reaches 30 min and the alternate's sample is kept for failover.
     #[tokio::test]
     #[traced_test]
-    async fn entry_probe_noise_only_difference_keeps_backoff_to_300s() -> Result {
-        // Every round still runs the full ephemeral TLS probe exchange on both entrances, while pinning
-        // reported samples to 5 ms (`relay`) vs 500 us (`entry`): 90% (>20%) faster relatively, 4.5 ms
-        // (< `ENTRY_MIN_GAIN` = 10 ms) absolute difference, without wall-clock scheduler jitter crossing 10 ms.
+    async fn entry_probe_quiet_below_min_gain_keeps_bounded_backup_samples() -> Result {
+        // Pinned samples: 5 ms (`relay`, also its live RTT) vs 500 us (`entry`): 90% (>20%) faster relatively,
+        // 4.5 ms (< `ENTRY_MIN_GAIN` = 10 ms) absolute difference.
         let mut rig =
             EntryProbeRig::start_with_fixed_rtts(Duration::from_millis(5), Duration::from_micros(500))
                 .await?;
@@ -4264,38 +4638,212 @@ mod tests {
             datagrams: Datagrams::from(b"stays on current entrance"),
             queued: None,
         };
-        assert_eq!(
-            rig.watch.get().as_ref().map(|s| s.access_url()),
-            Some(&rig.relay.url),
-            "initial sub-10ms difference must not switch entrances"
-        );
+        assert_eq!(rig.access(), Some(rig.relay.url.clone()));
         assert_eq!((rig.relay.accepted(), rig.entry.accepted()), (2, 1));
 
-        for (gap_secs, total_secs) in [
-            (30u64, 30u64),
-            (60, 90),
-            (120, 210),
-            (240, 450),
-            (300, 750),
-            (300, 1050),
-        ] {
-            rig.assert_silent_for(
-                Duration::from_secs(gap_secs - 2),
-                &format!("t={}s (before {total_secs}s)", total_secs - 2),
-            )
+        // t = 30 .. 930s: the entry's sample (t = 0) is younger than 30 min, nothing is dialed.
+        rig.follow_schedule(5, (0, 0), 0).await?;
+        // t = 1890s: it is older, so the entry is measured again; then quiet again for 30 min.
+        rig.assert_silent_for(Duration::from_secs(958), "before t=1890s").await?;
+        rig.advance_expect(Duration::from_secs(2), PERIODIC, "t=1890s backup sample refresh")
             .await?;
-            rig.advance_expect_round(Duration::from_secs(2), &format!("t={total_secs}s"))
-                .await?;
-            assert_eq!(
-                rig.watch.get().as_ref().map(|s| s.access_url()),
-                Some(&rig.relay.url),
-                "must stay on initial entrance at t={total_secs}s"
-            );
-        }
+        rig.assert_silent_for(Duration::from_secs(1798), "before t=3690s").await?;
+        rig.advance_expect(Duration::from_secs(2), PERIODIC, "t=3690s backup sample refresh")
+            .await?;
+        assert_eq!(rig.access(), Some(rig.relay.url.clone()));
         send_recv_echo(packet, &rig.send_tx, &mut rig.recv_rx).await?;
-        assert_eq!((rig.relay.accepted(), rig.entry.accepted()), (8, 7));
         rig.cancel.cancel();
         Ok(())
+    }
+
+    /// ember: an endpoint with periodic entrance probes off (`RelayConfig::without_entry_probes`, as still.fail's
+    /// keepers and probes) and no sample at all still reaches the relay through its explicit entrance when the
+    /// canonical URL does not answer, and dials nothing more while healthy.
+    #[tokio::test]
+    #[traced_test]
+    async fn entry_probes_off_fails_over_to_explicit_entry_without_samples() -> Result {
+        let (_map, upstream_relay, _server) = test_utils::run_relay_server().await?;
+        let target = format!(
+            "{}:{}",
+            upstream_relay.host_str().unwrap(),
+            upstream_relay.port_or_known_default().unwrap()
+        );
+        let entry = CountingEntrance::bind(target, 0).await?;
+        let dead = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .std_context("bind dead canonical")?;
+            listener.local_addr().std_context("dead addr")?
+        };
+        let canonical: RelayUrl = format!("https://{dead}").parse().std_context("canonical url")?;
+        let (recv_tx, _recv_rx) = mpsc::channel(8);
+        let (_send_tx, send_rx) = mpsc::channel(8);
+        let (inbox_tx, inbox_rx) = mpsc::channel(64);
+        let watch = HomeRelayWatch::default();
+        watch.set(canonical.clone(), RelayConnectionState::Connecting);
+        let cancel = CancellationToken::new();
+        let mut actor = ActiveRelayActor::new(ActiveRelayActorOptions {
+            url: canonical.clone(),
+            entries: vec![entry.url.clone()],
+            entry_probes: false,
+            endpoints_present: Default::default(),
+            inbox: inbox_rx,
+            relay_datagrams_send: send_rx,
+            relay_datagrams_recv: recv_tx,
+            connection_opts: test_connection_opts(),
+            stop_token: cancel.clone(),
+            metrics: Default::default(),
+            my_relay: watch.clone(),
+        });
+        inbox_tx
+            .send(ActiveRelayMessage::SetHomeRelay(true))
+            .await
+            .std_context("set home relay")?;
+        actor.start_entry_probes(inbox_tx.clone());
+        assert!(actor._entry_probes.is_none(), "no probe loop while probes are off");
+        assert!(actor.last_samples.is_empty());
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+        let mut updates = watch.watch();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !updates.get().as_ref().is_some_and(|s| s.is_connected()) {
+                updates.updated().await.expect("watch open");
+            }
+        })
+        .await
+        .std_context("connected through the explicit entrance")?;
+        assert_eq!(
+            watch.get().map(|s| s.access_url().clone()),
+            Some(entry.url.clone())
+        );
+        assert_eq!(entry.accepted(), 1, "only the formal connection");
+        // Healthy for an hour of virtual time: no probe dial at all.
+        for _ in 0..12 {
+            EntryProbeRig::advance_clock(Duration::from_secs(300)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let (tx, rx) = oneshot::channel();
+        inbox_tx
+            .send(ActiveRelayMessage::PingServer(tx))
+            .await
+            .std_context("ping")?;
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .std_context("ping timeout")?
+            .std_context("ping dropped")?;
+        assert_eq!(entry.accepted(), 1, "periodic probe dials with probes off");
+        cancel.cancel();
+        Ok(())
+    }
+
+    fn unit_actor(relay: &RelayUrl, entries: Vec<RelayUrl>) -> (ActiveRelayActor, mpsc::Sender<ActiveRelayMessage>) {
+        let (inbox_tx, inbox) = mpsc::channel(64);
+        let (_send_tx, relay_datagrams_send) = mpsc::channel(1);
+        let (relay_datagrams_recv, _recv_rx) = mpsc::channel(1);
+        let actor = ActiveRelayActor::new(ActiveRelayActorOptions {
+            url: relay.clone(),
+            entries,
+            entry_probes: true,
+            endpoints_present: Default::default(),
+            inbox,
+            relay_datagrams_send,
+            relay_datagrams_recv,
+            connection_opts: test_connection_opts(),
+            stop_token: CancellationToken::new(),
+            metrics: Default::default(),
+            my_relay: Default::default(),
+        });
+        (actor, inbox_tx)
+    }
+
+    /// ember: without samples a failed connection goes through the configured entrances in order after the current
+    /// one; measured alternates come first, fastest first.
+    #[tokio::test]
+    async fn fallback_order_without_samples_uses_explicit_entries() {
+        let relay: RelayUrl = "https://relay.example.com".parse().unwrap();
+        let a: RelayUrl = "https://a.example.com".parse().unwrap();
+        let b: RelayUrl = "https://b.example.com".parse().unwrap();
+        let (mut actor, _inbox) = unit_actor(&relay, vec![a.clone(), b.clone()]);
+        assert_eq!(actor.fallback_order(), vec![a.clone(), b.clone()]);
+        actor.access = a.clone();
+        assert_eq!(actor.fallback_order(), vec![b.clone(), relay.clone()]);
+        actor.access = relay.clone();
+        actor.last_samples = vec![(b.clone(), Duration::from_millis(10), n0_future::time::Instant::now())];
+        assert_eq!(actor.fallback_order(), vec![b, a]);
+    }
+
+    /// ember: samples of a round begun before `trigger_probe_now` (an older network generation) arrive late: they
+    /// neither replace the samples kept nor pick an entrance, and the round asked for follows.
+    #[tokio::test]
+    async fn late_round_of_older_generation_is_ignored() {
+        let relay: RelayUrl = "https://relay.example.com".parse().unwrap();
+        let entry: RelayUrl = "https://entry.example.com".parse().unwrap();
+        let (mut actor, _inbox) = unit_actor(&relay, vec![entry.clone()]);
+        let kept = vec![(entry.clone(), Duration::from_millis(80), n0_future::time::Instant::now())];
+        actor.last_samples = kept.clone();
+        actor.has_compared = false;
+        let old_epoch = actor.probe_epoch;
+        actor.trigger_probe_now();
+        let (next_tx, mut next_rx) = oneshot::channel();
+        let chosen = actor.on_entry_samples(
+            vec![
+                (relay.clone(), Duration::from_millis(200)),
+                (entry.clone(), Duration::from_millis(20)),
+            ],
+            Some(super::EntryProbeRound {
+                entries_gen: actor.entries_gen,
+                round_epoch: old_epoch,
+                attempted: vec![relay.clone(), entry.clone()],
+                next_tx,
+            }),
+            true,
+        );
+        assert_eq!(chosen, None, "a late round must not switch entrances");
+        assert_eq!(actor.last_samples, kept, "a late round must not overwrite samples");
+        assert_eq!(actor.candidate, None);
+        assert_eq!(
+            next_rx.try_recv().unwrap(),
+            super::NextProbeRound {
+                delay: super::ENTRY_PROBE_INTERVAL,
+                only: None
+            }
+        );
+    }
+
+    /// ember: dials that keep failing within one fault cycle ask for one probe round, not one per failure, and
+    /// each untried entrance is dialed at once before the backoff applies.
+    #[tokio::test(start_paused = true)]
+    async fn repeated_dial_failures_ask_for_one_probe_round() {
+        let dead = |port| -> RelayUrl { format!("http://127.0.0.1:{port}").parse().unwrap() };
+        // Ports nothing listens on.
+        let mut ports = Vec::new();
+        for _ in 0..2 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            ports.push(listener.local_addr().unwrap().port());
+        }
+        let relay = dead(ports[0]);
+        let entry = dead(ports[1]);
+        let (mut actor, _inbox) = unit_actor(&relay, vec![entry.clone()]);
+        actor.entry_probes = false;
+        actor.is_home_relay = true;
+        let mut probe_now = actor.probe_now_tx.subscribe();
+        let stop = actor.stop_token.clone();
+        let task = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+        let mut rounds = 0;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        while tokio::time::Instant::now() < deadline {
+            tokio::select! {
+                res = probe_now.changed() => {
+                    res.expect("actor alive");
+                    rounds += 1;
+                }
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+        }
+        assert_eq!(rounds, 1, "one probe round per fault cycle");
+        stop.cancel();
+        drop(task);
     }
 
     #[tokio::test]
@@ -4308,6 +4856,7 @@ mod tests {
         let mut actor = ActiveRelayActor::new(ActiveRelayActorOptions {
             url: relay.clone(),
             entries: vec![entry.clone()],
+            entry_probes: true,
             endpoints_present: Default::default(),
             inbox,
             relay_datagrams_send,
@@ -4328,12 +4877,14 @@ mod tests {
             my_relay: Default::default(),
         });
 
+        actor.probe_jitter = false;
         let step = |actor: &mut ActiveRelayActor, r_us: u64, e_us: u64| -> (Option<RelayUrl>, Duration) {
-            let (delay_tx, mut delay_rx) = oneshot::channel();
+            let (next_tx, mut next_rx) = oneshot::channel();
             let round = super::EntryProbeRound {
                 entries_gen: actor.entries_gen,
                 round_epoch: actor.probe_epoch,
-                delay_tx,
+                attempted: vec![relay.clone(), entry.clone()],
+                next_tx,
             };
             let chosen = actor.on_entry_samples(
                 vec![
@@ -4343,7 +4894,7 @@ mod tests {
                 Some(round),
                 true,
             );
-            (chosen, delay_rx.try_recv().unwrap())
+            (chosen, next_rx.try_recv().unwrap().delay)
         };
 
         // Exact 20% boundary (`50 ms -> 40 ms`: 10 ms == `ENTRY_MIN_GAIN`, `40 * 5 == 50 * 4`) is rejected even on the
@@ -4352,7 +4903,7 @@ mod tests {
         assert_eq!(actor.candidate, None);
 
         // Sub-ms loopback noise (500us vs 200us: 60% faster, 0.3ms < 10ms) and 30ms vs 22ms (26.7% faster, 8ms < 10ms)
-        // never create a candidate and back off all the way to 300s.
+        // never create a candidate and back off towards the 30 min ceiling.
         assert_eq!(step(&mut actor, 500, 200), (None, Duration::from_secs(60)));
         assert_eq!(actor.candidate, None);
         assert_eq!(step(&mut actor, 30_000, 22_000), (None, Duration::from_secs(120)));
@@ -4360,14 +4911,18 @@ mod tests {
         // 60ms vs 49ms: 11ms >= 10ms, but < 20% faster (`49 * 5 >= 60 * 4`), still no candidate.
         assert_eq!(step(&mut actor, 60_000, 49_000), (None, Duration::from_secs(240)));
         assert_eq!(actor.candidate, None);
-        // 1us short of 10ms (`30_000us -> 20_001us`: 9.999ms < 10ms) stays rejected at 300s cap.
-        assert_eq!(step(&mut actor, 30_000, 20_001), (None, Duration::from_secs(300)));
-        assert_eq!(step(&mut actor, 30_000, 21_000), (None, Duration::from_secs(300)));
+        // 1us short of 10ms (`30_000us -> 20_001us`: 9.999ms < 10ms) stays rejected, backing off up to 30 min.
+        assert_eq!(step(&mut actor, 30_000, 20_001), (None, Duration::from_secs(480)));
+        assert_eq!(step(&mut actor, 30_000, 21_000), (None, Duration::from_secs(960)));
+        assert_eq!(step(&mut actor, 30_000, 21_000), (None, Duration::from_secs(1800)));
+        assert_eq!(step(&mut actor, 30_000, 21_000), (None, Duration::from_secs(1800)));
 
         // Exact 10ms boundary (`30 ms -> 20 ms`: 10 ms == `ENTRY_MIN_GAIN` and `20 * 5 < 30 * 4`) passes: subsequent
-        // comparison records candidate on round 1 (resetting sleep to 30s) and confirms switch on round 2.
+        // comparison records candidate on round 1 (a confirming round 30s later, the backoff itself kept at 30 min)
+        // and confirms switch on round 2.
         assert_eq!(step(&mut actor, 30_000, 20_000), (None, Duration::from_secs(30)));
         assert_eq!(actor.candidate, Some((entry.clone(), 1)));
+        assert_eq!(actor.probe_interval, Duration::from_secs(1800));
         assert_eq!(step(&mut actor, 30_000, 20_000), (Some(entry.clone()), Duration::from_secs(30)));
         assert_eq!(actor.candidate, None);
 
@@ -4653,6 +5208,7 @@ mod tests {
             ActiveRelayActor::new(ActiveRelayActorOptions {
                 url: proxy_url.clone(),
                 entries: Vec::new(),
+                entry_probes: true,
                 endpoints_present: Default::default(),
                 inbox: inbox_rx,
                 relay_datagrams_send: send_rx,
@@ -4767,6 +5323,7 @@ mod tests {
             ActiveRelayActor::new(ActiveRelayActorOptions {
                 url: proxy_url.clone(),
                 entries: Vec::new(),
+                entry_probes: true,
                 endpoints_present: Default::default(),
                 inbox: inbox_rx,
                 relay_datagrams_send: send_rx,
@@ -4854,6 +5411,7 @@ mod tests {
         let mut actor = ActiveRelayActor::new(ActiveRelayActorOptions {
             url: relay_url.clone(),
             entries: Vec::new(),
+            entry_probes: true,
             endpoints_present: Default::default(),
             inbox: inbox_rx,
             relay_datagrams_send: send_rx,
@@ -4882,6 +5440,7 @@ mod tests {
             pong_pending: None,
             established: true,
             same_endpoint_id_connected: false,
+            measure: None,
             test_pong: None,
         };
 
@@ -5020,6 +5579,7 @@ mod tests {
             ActiveRelayActor::new(ActiveRelayActorOptions {
                 url: proxy_url.clone(),
                 entries: Vec::new(),
+                entry_probes: true,
                 endpoints_present: Default::default(),
                 inbox: inbox_rx,
                 relay_datagrams_send: send_rx,

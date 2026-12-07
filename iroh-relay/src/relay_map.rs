@@ -247,6 +247,20 @@ pub struct RelayConfig {
     /// connecting to more than one at once with the same endpoint ID would displace the older connection.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<RelayUrl>,
+    /// ember: whether `entries` are compared with this relay's own address periodically, to move to a faster one
+    /// (the default). Without it they are still tried, in order, when the connection fails.
+    ///
+    /// Set via [`RelayConfig::without_entry_probes`].
+    #[serde(default = "entry_probes_default", skip_serializing_if = "is_entry_probes_default")]
+    pub entry_probes: bool,
+}
+
+fn entry_probes_default() -> bool {
+    true
+}
+
+fn is_entry_probes_default(entry_probes: &bool) -> bool {
+    *entry_probes
 }
 
 impl RelayConfig {
@@ -257,6 +271,7 @@ impl RelayConfig {
             quic,
             auth_token: None,
             entries: Vec::new(),
+            entry_probes: true,
         }
     }
 
@@ -278,6 +293,13 @@ impl RelayConfig {
         self.entries = entries.into_iter().filter(|url| url != &self.url).collect();
         self
     }
+
+    /// ember: no periodic comparison of the entrances (`entries`) for this relay, as for a short-lived or auxiliary
+    /// endpoint. A connection that fails still moves on to the next entrance, even before any was measured.
+    pub fn without_entry_probes(mut self) -> Self {
+        self.entry_probes = false;
+        self
+    }
 }
 
 impl From<RelayUrl> for RelayConfig {
@@ -287,6 +309,7 @@ impl From<RelayUrl> for RelayConfig {
             quic: quic_config(),
             auth_token: None,
             entries: Vec::new(),
+            entry_probes: true,
         }
     }
 }

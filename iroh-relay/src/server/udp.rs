@@ -256,6 +256,7 @@ async fn read(
                     segment_size: None,
                     contents,
                 };
+                metrics.record_recv_datagrams(&datagrams);
                 if let Err(err) = clients.send_packet(dst, datagrams, peer.endpoint_id, &metrics) {
                     trace!("udp forward: {err:#}");
                 }

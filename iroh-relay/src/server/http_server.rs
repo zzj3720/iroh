@@ -1664,6 +1664,22 @@ mod tests {
         service.shutdown().await;
 
         assert_eq!(metrics.accepts.get(), metrics.disconnects.get());
+        // ember: each closed connection counted once by its life and whether it relayed; both here relayed.
+        let fwd = metrics.conns_closed_lt1s_fwd.get()
+            + metrics.conns_closed_1s_10s_fwd.get()
+            + metrics.conns_closed_10s_60s_fwd.get()
+            + metrics.conns_closed_ge60s_fwd.get();
+        let idle = metrics.conns_closed_lt1s_idle.get()
+            + metrics.conns_closed_1s_10s_idle.get()
+            + metrics.conns_closed_10s_60s_idle.get()
+            + metrics.conns_closed_ge60s_idle.get();
+        assert_eq!(fwd + idle, metrics.disconnects.get());
+        assert_eq!(fwd, 2);
+        let frames = metrics.recv_frames_le128.get()
+            + metrics.recv_frames_le512.get()
+            + metrics.recv_frames_le1200.get()
+            + metrics.recv_frames_gt1200.get();
+        assert_eq!(frames, metrics.send_packets_recv.get());
 
         Ok(())
     }

@@ -170,6 +170,7 @@ impl Client {
             rate_limited,
             metrics,
             udp,
+            forwarded: false,
         };
 
         // start io loop
@@ -361,6 +362,8 @@ struct Actor<S> {
     metrics: Arc<Metrics>,
     /// ember: the relay's UDP way to this client, if it took it.
     udp: Option<UdpRegistration>,
+    /// ember: whether a datagram was relayed from or to this client yet (`Metrics::record_conn_closed`).
+    forwarded: bool,
 }
 
 impl<S> Actor<S>
@@ -375,6 +378,7 @@ where
         if self.client_counter.update(self.guard.endpoint_id()) {
             self.metrics.unique_client_keys.inc();
         }
+        let opened = tokio::time::Instant::now();
         match self.run_inner(done).await {
             Err(e) => {
                 warn!("actor errored {e:#}, exiting");
@@ -385,6 +389,8 @@ where
         }
 
         self.clients.unregister(self.guard, &self.metrics);
+        self.metrics
+            .record_conn_closed(opened.elapsed(), self.forwarded);
         self.metrics.disconnects.inc();
     }
 
@@ -443,6 +449,7 @@ where
                         return Err(e!(RunError::HandleDropped));
                     }
                     let mut fed = false;
+                    self.forwarded = true;
                     for packet in send_packets_buf.drain(..) {
                         if packet.queued.elapsed() > MAX_PACKET_WAIT {
                             trace!("packet waited too long, dropping");
@@ -548,6 +555,8 @@ where
                 datagrams,
             } => {
                 let packet_len = datagrams.contents.len();
+                self.forwarded = true;
+                self.metrics.record_recv_datagrams(&datagrams);
                 if let Err(err @ ForwardPacketError { .. }) =
                     self.handle_frame_send_packet(dst_key, datagrams)
                 {
@@ -698,6 +707,7 @@ mod tests {
             rate_limited: None,
             metrics,
             udp: None,
+            forwarded: false,
         };
 
         let done = CancellationToken::new();

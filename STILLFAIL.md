@@ -61,6 +61,15 @@ explicit entrance; once every one was tried the reconnect backoff applies. A fau
 one per failed dial. `RelayConfig::without_entry_probes` turns the periodic probes off for a relay (keepers and probes
 of still.fail's mesh) while keeping that failover.
 
+`Builder::backup_path_timing(keep_alive_interval, max_idle_timeout)` (off by default) gives each `Backup` path a slower
+keep-alive and idle timeout while its connection has another, `Available` path open; a path selected again gets its
+previous timing back and one PING at once. The timing is set only as a path is registered or its status really
+changes, never on the selection pass that runs every second: noq's `set_max_idle_timeout` re-arms the path's idle timer
+from now even with the same value, which would keep a dead backup path from ever being given up. Relay paths of an
+endpoint on one relay keep their own 30 s idle timeout and are not slowed. Backup paths registered before their
+connection had an `Available` path are slowed once it opens. `max_idle_timeout` is raised to at least twice
+`keep_alive_interval`.
+
 Per-remote disabled relay addresses (`Endpoint::set_disabled_relays`, `ConnectOptions::with_disabled_relays`) are
 shelved inside `RemotePathState` instead of erased: while disabled, no further datagrams are handed to relay transports
 and active or opening paths through disabled relays are closed; when `set_disabled_relays` allows a shelved relay again,

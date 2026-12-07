@@ -188,6 +188,9 @@ pub(crate) struct Options {
     /// ember: whether the endpoint was built with `Builder::home_on_every_relay`.
     pub(crate) home_on_every_relay: bool,
 
+    /// ember: `Builder::backup_path_timing`.
+    pub(crate) backup_path_timing: Option<(Duration, Duration)>,
+
     /// TLS configuration for HTTPS and non-iroh-QUIC connections.
     pub(crate) tls_config: rustls::ClientConfig,
 
@@ -921,6 +924,7 @@ impl EndpointInner {
             relay_udp,
             relay_allowlist,
             home_on_every_relay,
+            backup_path_timing,
             server_config,
             tls_config,
             metrics,
@@ -1049,6 +1053,7 @@ impl EndpointInner {
                 span.clone(),
                 relay_maps.len() > 1,
                 relay_policies.clone(),
+                backup_path_timing,
             )
         };
 
@@ -1562,6 +1567,23 @@ impl EndpointInner {
             .await
             .ok()?;
         rx.await.ok()
+    }
+
+    /// ember: runs `remote`'s path selection `times` over at once (tests).
+    #[cfg(test)]
+    pub(crate) async fn replay_path_selection(&self, remote: EndpointId, times: u32) -> bool {
+        let (tx, rx) = oneshot::channel();
+        let Some(actor) = self.remote_actors.get(&remote) else {
+            return false;
+        };
+        if actor
+            .send(RemoteStateMessage::ReplaySelection(times, tx))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.is_ok()
     }
 
     /// ember: returns `(opening_for_relay, lost_for_relay, relay_lost_total)` for `conn_stable_id` on `remote` (tests).
@@ -2626,6 +2648,7 @@ mod tests {
             proxy_url: None,
             relay_udp: false,
             home_on_every_relay: false,
+            backup_path_timing: None,
             relay_allowlist: None,
             dns_resolver: DnsResolver::new(),
             server_config,
@@ -3064,6 +3087,7 @@ mod tests {
             proxy_url: None,
             relay_udp: false,
             home_on_every_relay: false,
+            backup_path_timing: None,
             relay_allowlist: None,
             server_config,
             tls_config: CaTlsConfig::default()

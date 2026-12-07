@@ -4,6 +4,7 @@ use std::{
     hash::Hash,
     sync::Arc,
     task::{Context, Poll, Waker, ready},
+    time::Duration,
 };
 
 use iroh_base::{CustomAddr, EndpointAddr, EndpointId, RelayUrl};
@@ -152,6 +153,8 @@ struct Tasks {
     several_relays: bool,
     /// ember: the relays each remote is not to be reached through (`Endpoint::set_disabled_relays`).
     relay_policies: RelayPolicies,
+    /// ember: `Builder::backup_path_timing`.
+    backup_timing: Option<(Duration, Duration)>,
     /// The tracing span for this endpoint, to be used as parent span for `RemoteStateActor` tasks.
     span: Span,
 }
@@ -167,6 +170,7 @@ impl RemoteMap {
         span: Span,
         several_relays: bool,
         relay_policies: RelayPolicies,
+        backup_timing: Option<(Duration, Duration)>,
     ) -> Self {
         Self {
             mapped_addrs: Default::default(),
@@ -181,6 +185,7 @@ impl RemoteMap {
                 path_selector,
                 several_relays,
                 relay_policies,
+                backup_timing,
                 span,
             },
         }
@@ -427,6 +432,7 @@ impl Tasks {
             self.path_selector.clone(),
             self.several_relays,
             self.relay_policies.clone(),
+            self.backup_timing,
         )
         .start(
             initial_msgs,
@@ -614,6 +620,7 @@ mod tests {
             Span::none(),
             false,
             RelayPolicies::default(),
+            None,
         );
         let guards = (watchable, shutdown_token.clone().drop_guard());
         (remote_map, shutdown_token, guards)

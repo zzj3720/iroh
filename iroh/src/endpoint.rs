@@ -11,7 +11,7 @@
 //!
 //! [module docs]: crate
 
-use std::{collections::BTreeSet, net::SocketAddr, pin::Pin, sync::Arc};
+use std::{collections::BTreeSet, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 
 #[cfg(not(wasm_browser))]
 use ipnet::{Ipv4Net, Ipv6Net};
@@ -141,6 +141,8 @@ pub struct Builder {
     relay_udp: bool,
     relay_allowlist: Option<BTreeSet<RelayUrl>>,
     home_on_every_relay: bool,
+    /// ember: [`Builder::backup_path_timing`].
+    backup_path_timing: Option<(Duration, Duration)>,
     ca_tls_config: Option<CaTlsConfig>,
     #[cfg(not(wasm_browser))]
     dns_resolver: Option<DnsResolver>,
@@ -212,6 +214,7 @@ impl Builder {
             relay_udp: false,
             relay_allowlist: None,
             home_on_every_relay: false,
+            backup_path_timing: None,
             ca_tls_config: None,
             #[cfg(not(wasm_browser))]
             dns_resolver: None,
@@ -279,6 +282,7 @@ impl Builder {
             relay_udp: self.relay_udp,
             relay_allowlist: self.relay_allowlist,
             home_on_every_relay: self.home_on_every_relay,
+            backup_path_timing: self.backup_path_timing,
             #[cfg(not(wasm_browser))]
             dns_resolver,
             server_config,
@@ -743,6 +747,37 @@ impl Builder {
     /// relays them by the WebSocket as before. Off by default; not in browsers.
     pub fn relay_udp(mut self, relay_udp: bool) -> Self {
         self.relay_udp = relay_udp;
+        self
+    }
+
+    /// ember: a slower keep-alive interval and idle timeout for each path that is a `Backup` while its connection has
+    /// an `Available` one (the selected path) open, in place of the transport config's
+    /// ([`QuicTransportConfigBuilder::default_path_keep_alive_interval`],
+    /// [`QuicTransportConfigBuilder::default_path_max_idle_timeout`]): a standby path costs fewer keep-alive packets,
+    /// and one that dies is still given up within `max_idle_timeout`. A path selected again gets its timing back at
+    /// once and is pinged. The timing changes only as a path opens or its status changes. A path is never slowed
+    /// while the connection has no other `Available` path, nor a relay path of an endpoint on one relay (it keeps its
+    /// longer relay idle timeout). Off (none) by default: every path keeps the transport config's timing.
+    ///
+    /// `max_idle_timeout` must be at least twice `keep_alive_interval`, so one lost keep-alive does not give a working
+    /// backup path up; a shorter one is raised to that.
+    pub fn backup_path_timing(
+        mut self,
+        keep_alive_interval: Duration,
+        max_idle_timeout: Duration,
+    ) -> Self {
+        let floor = keep_alive_interval.saturating_mul(2);
+        let max_idle_timeout = if max_idle_timeout < floor {
+            warn!(
+                ?keep_alive_interval,
+                ?max_idle_timeout,
+                "backup_path_timing: max_idle_timeout below twice keep_alive_interval, raised to it"
+            );
+            floor
+        } else {
+            max_idle_timeout
+        };
+        self.backup_path_timing = Some((keep_alive_interval, max_idle_timeout));
         self
     }
 
@@ -1310,6 +1345,12 @@ impl Endpoint {
     /// it to be able to connect to this endpoint.
     pub fn id(&self) -> EndpointId {
         self.inner.static_config.tls_config.secret_key.public()
+    }
+
+    /// ember: runs `remote`'s path selection `times` over at once (tests).
+    #[cfg(test)]
+    pub(crate) async fn replay_path_selection(&self, remote: EndpointId, times: u32) -> bool {
+        self.inner.replay_path_selection(remote, times).await
     }
 
     /// Returns the current [`EndpointAddr`].

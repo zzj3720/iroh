@@ -85,12 +85,32 @@ impl Preset for Arc<TestTransport> {
 #[derive(Debug, Clone, Default)]
 pub struct TestNetwork {
     inner: Arc<Mutex<TestNetworkInner>>,
+    /// ember: the transport id of this network's addresses, [`TEST_TRANSPORT_ID`] where none is given.
+    transport_id: Option<u64>,
 }
 
 impl TestNetwork {
     /// Creates a new empty test network.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// ember: a network whose addresses carry another transport id, so an endpoint can be on two at once (two
+    /// custom paths to one remote).
+    pub fn with_transport_id(transport_id: u64) -> Self {
+        Self {
+            transport_id: Some(transport_id),
+            ..Self::default()
+        }
+    }
+
+    fn transport_id(&self) -> u64 {
+        self.transport_id.unwrap_or(TEST_TRANSPORT_ID)
+    }
+
+    /// ember: the address of `endpoint` on this network.
+    pub fn custom_addr(&self, endpoint: EndpointId) -> CustomAddr {
+        CustomAddr::from((self.transport_id(), &endpoint.as_bytes()[..]))
     }
 
     /// Creates an address lookup service for this network.
@@ -104,7 +124,7 @@ impl TestNetwork {
     ///
     /// Returns an error if the ID already exists in the network.
     pub fn create_transport(&self, id: EndpointId) -> io::Result<Arc<TestTransport>> {
-        let id_custom = to_custom_addr(id);
+        let id_custom = self.custom_addr(id);
         let mut guard = self.inner.lock().expect("poisoned");
         if guard.channels.contains_key(&id) {
             return Err(io::Error::other("endpoint ID already exists in network"));
@@ -167,10 +187,9 @@ impl AddressLookup for TestAddrLookup {
             Some(Box::pin(n0_future::stream::once(Ok(Item::new(
                 EndpointInfo {
                     endpoint_id,
-                    data: EndpointData::from_iter([TransportAddr::Custom(CustomAddr::from_parts(
-                        TEST_TRANSPORT_ID,
-                        endpoint_id.as_bytes(),
-                    ))]),
+                    data: EndpointData::from_iter([TransportAddr::Custom(
+                        self.network.custom_addr(endpoint_id),
+                    )]),
                 },
                 "test discovery",
                 None,
@@ -192,8 +211,8 @@ pub fn to_custom_addr(endpoint: EndpointId) -> CustomAddr {
     CustomAddr::from((TEST_TRANSPORT_ID, &endpoint.as_bytes()[..]))
 }
 
-fn try_parse_custom_addr(addr: &CustomAddr) -> io::Result<EndpointId> {
-    if addr.id() != TEST_TRANSPORT_ID {
+fn try_parse_custom_addr(addr: &CustomAddr, transport_id: u64) -> io::Result<EndpointId> {
+    if addr.id() != transport_id {
         return Err(io::Error::other("unexpected transport id"));
     }
     let key_bytes: &[u8; 32] = addr
@@ -205,7 +224,7 @@ fn try_parse_custom_addr(addr: &CustomAddr) -> io::Result<EndpointId> {
 
 impl TestSender {
     fn send_sync(&self, dst: &CustomAddr, packets: Vec<Packet>) -> io::Result<()> {
-        let to_id = try_parse_custom_addr(dst)?;
+        let to_id = try_parse_custom_addr(dst, self.network.transport_id())?;
         let guard = self.network.inner.lock().expect("poisoned");
         if guard.dropping || guard.black_holes.contains(&to_id) {
             return Ok(());
@@ -236,7 +255,7 @@ impl TestSender {
     }
 
     fn split(&self, transmit: &Transmit) -> impl Iterator<Item = Packet> {
-        let from = to_custom_addr(self.id);
+        let from = self.network.custom_addr(self.id);
         let segment_size = transmit.segment_size.unwrap_or(transmit.contents.len());
         transmit
             .contents
@@ -250,7 +269,7 @@ impl TestSender {
 
 impl CustomSender for TestSender {
     fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
-        addr.id() == TEST_TRANSPORT_ID
+        addr.id() == self.network.transport_id()
     }
 
     fn poll_send(
@@ -319,7 +338,8 @@ impl CustomEndpoint for TestTransport {
             if buf.len() < packet.data.len() {
                 break;
             }
-            let from = try_parse_custom_addr(&packet.from).expect("valid custom addr");
+            let from = try_parse_custom_addr(&packet.from, self.network.transport_id())
+                .expect("valid custom addr");
             info!(
                 "recv {} -> {}: copying {} bytes",
                 from.fmt_short(),
@@ -327,7 +347,7 @@ impl CustomEndpoint for TestTransport {
                 packet.data.len()
             );
             buf[..packet.data.len()].copy_from_slice(&packet.data);
-            *recv_info = RecvInfo::new(packet.from, Some(to_custom_addr(self.id)));
+            *recv_info = RecvInfo::new(packet.from, Some(self.network.custom_addr(self.id)));
             meta.len = packet.data.len();
             meta.stride = packet.data.len();
             count += 1;
@@ -1361,6 +1381,214 @@ mod tests {
 
         conn.close(0u32.into(), b"done");
         accepting.abort();
+        client.close().await;
+        server.close().await;
+        Ok(())
+    }
+    /// ember: the transport id of the second test network of `backup_timing_pair`.
+    const BACKUP_TRANSPORT_ID: u64 = 0x21;
+
+    /// ember: endpoints on two in-memory networks only (no IP, no relay): `primary`'s path
+    /// preferred (`Available`), `backup`'s a `Backup`; paths kept alive every second and given up after 3 s by
+    /// default, and `Builder::backup_path_timing` as given.
+    async fn backup_timing_pair(
+        primary: &TestNetwork,
+        backup: &TestNetwork,
+        timing: Option<(Duration, Duration)>,
+    ) -> Result<(Endpoint, Endpoint, Router, Connection)> {
+        let build = |key: SecretKey| -> Result<Builder> {
+            let mut builder = Endpoint::builder(presets::Minimal)
+                .secret_key(key.clone())
+                .clear_ip_transports()
+                .add_custom_transport(primary.create_transport(key.public())?)
+                .add_custom_transport(backup.create_transport(key.public())?)
+                .path_selector(Arc::new(BiasedRttPathSelector::default().with_bias(
+                    AddrKind::Custom(TEST_TRANSPORT_ID),
+                    TransportBias::primary().with_rtt_advantage(Duration::from_secs(10)),
+                )))
+                .transport_config(
+                    crate::endpoint::QuicTransportConfig::builder()
+                        .default_path_keep_alive_interval(Duration::from_secs(1))
+                        .default_path_max_idle_timeout(Duration::from_secs(3))
+                        .build(),
+                );
+            if let Some((keep_alive, idle)) = timing {
+                builder = builder.backup_path_timing(keep_alive, idle);
+            }
+            Ok(builder)
+        };
+        let s1 = SecretKey::generate();
+        let s2 = SecretKey::generate();
+        let client = build(s1)?.bind().await?;
+        let server = build(s2.clone())?.bind().await?;
+        let router = Router::builder(server.clone()).accept(ECHO_ALPN, Echo).spawn();
+        let addr = EndpointAddr::from_parts(
+            s2.public(),
+            [
+                TransportAddr::Custom(primary.custom_addr(s2.public())),
+                TransportAddr::Custom(backup.custom_addr(s2.public())),
+            ],
+        );
+        let conn = client.connect(addr, ECHO_ALPN).await?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !(conn.paths().iter().count() == 2 && is_custom_selected(&conn)) {
+                let _ = tokio::time::timeout(Duration::from_millis(300), verify_echo(&conn, b"settle")).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .anyerr()?;
+        // Let status changes and their PATH_STATUS frames settle.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        Ok((client, server, router, conn))
+    }
+
+    fn is_backup_path(path: &crate::endpoint::Path<'_>) -> bool {
+        matches!(path.remote_addr(), TransportAddr::Custom(a) if a.id() == BACKUP_TRANSPORT_ID)
+    }
+
+    /// `(backup, available)` PING frames sent by the client on its two paths.
+    fn pings(conn: &Connection) -> (u64, u64) {
+        let mut out = (0, 0);
+        for path in conn.paths().iter() {
+            let ping = path.stats().frame_tx.ping;
+            if path.is_selected() {
+                out.1 += ping;
+            } else {
+                out.0 += ping;
+            }
+        }
+        out
+    }
+
+    async fn idle_pings(timing: Option<(Duration, Duration)>) -> Result<(u64, u64)> {
+        let primary = TestNetwork::new();
+        let backup = TestNetwork::with_transport_id(BACKUP_TRANSPORT_ID);
+        let (client, server, router, conn) = backup_timing_pair(&primary, &backup, timing).await?;
+        let before = pings(&conn);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let after = pings(&conn);
+        assert!(is_custom_selected(&conn), "still on the custom path");
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        client.close().await;
+        server.close().await;
+        Ok((after.0 - before.0, after.1 - before.1))
+    }
+
+    /// ember: over 60 s of an idle connection (wall clock: noq's path timers do not follow tokio's paused clock), a `Backup` path on `backup_path_timing` (5 s / 15 s) sends
+    /// far fewer keep-alive PINGs than the `Available` one (1 s); without it both send alike (no change by default).
+    #[tokio::test]
+    async fn backup_path_timing_slows_only_backup_keep_alives() -> Result<()> {
+        let (backup, available) =
+            idle_pings(Some((Duration::from_secs(5), Duration::from_secs(15)))).await?;
+        println!("pings in 60 s with backup timing 5 s / 15 s: backup {backup}, available {available}");
+        assert!(available >= 30, "available path keep-alives: {available}");
+        assert!(
+            backup * 3 <= available && backup <= 15,
+            "backup path pinged {backup} times vs {available} on the available path"
+        );
+        let (backup, available) = idle_pings(None).await?;
+        println!("pings in 60 s without backup timing: backup {backup}, available {available}");
+        assert!(
+            backup * 3 > available,
+            "without backup timing the backup path keeps the default keep-alive: {backup} vs {available}"
+        );
+        Ok(())
+    }
+
+    /// ember: a dead `Backup` path on `backup_path_timing` (5 s / 15 s) is still given up within its idle timeout
+    /// (15 s after the last ack-eliciting packet, at most one 5 s keep-alive after the last one heard) while path
+    /// selection runs 60 times a second: the timing is set as a status changes, never on a pass
+    /// that changes nothing (noq re-arms a path's idle timer whenever its timeout is set, even to the same value).
+    #[tokio::test]
+    async fn dead_backup_path_is_given_up_despite_repeated_selection() -> Result<()> {
+        let primary = TestNetwork::new();
+        let backup_net = TestNetwork::with_transport_id(BACKUP_TRANSPORT_ID);
+        let (client, server, router, conn) = backup_timing_pair(
+            &primary,
+            &backup_net,
+            Some((Duration::from_secs(5), Duration::from_secs(15))),
+        )
+        .await?;
+        let backup = conn
+            .paths()
+            .iter()
+            .find(is_backup_path)
+            .map(|p| p.id())
+            .expect("backup path");
+        backup_net.set_dropping(true);
+        let lost = tokio::time::Instant::now();
+        let gone = loop {
+            assert!(
+                client.replay_path_selection(server.id(), 60).await,
+                "selection replayed"
+            );
+            if !conn.paths().iter().any(|p| p.id() == backup) {
+                break lost.elapsed();
+            }
+            assert!(
+                lost.elapsed() < Duration::from_secs(30),
+                "the dead backup path was kept alive by repeated selection"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        };
+        println!("dead backup path given up after {gone:?}");
+        assert!(
+            gone >= Duration::from_secs(9) && gone <= Duration::from_secs(25),
+            "dead backup path given up after {gone:?}, not within its 5 s keep-alive + 15 s idle timeout"
+        );
+        assert!(is_custom_selected(&conn), "still on the available path");
+        verify_echo(&conn, b"still on the available path").await?;
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        client.close().await;
+        server.close().await;
+        Ok(())
+    }
+
+    /// ember: the `Available` path killed, a stream goes on over the slowed `Backup` path within the available
+    /// path's idle timeout (3 s) + 1 s, the backup taking its fast timing back as it is selected.
+    #[tokio::test]
+    async fn stream_moves_to_slowed_backup_when_available_path_dies() -> Result<()> {
+        let primary = TestNetwork::new();
+        let backup = TestNetwork::with_transport_id(BACKUP_TRANSPORT_ID);
+        let (client, server, router, conn) = backup_timing_pair(
+            &primary,
+            &backup,
+            Some((Duration::from_secs(5), Duration::from_secs(15))),
+        )
+        .await?;
+        let mut buf = [0u8; 6];
+        let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut send, mut recv) = conn.open_bi().await.anyerr()?;
+            send.write_all(b"before").await.anyerr()?;
+            recv.read_exact(&mut buf).await.anyerr()?;
+            Ok::<_, n0_error::AnyError>((send, recv))
+        })
+        .await
+        .anyerr()??;
+        assert_eq!(&buf, b"before");
+
+        primary.set_dropping(true);
+        let lost = tokio::time::Instant::now();
+        send.write_all(b"after!").await.anyerr()?;
+        tokio::time::timeout(Duration::from_secs(6), recv.read_exact(&mut buf))
+            .await
+            .anyerr()?
+            .anyerr()?;
+        let took = lost.elapsed();
+        assert_eq!(&buf, b"after!");
+        println!("stream resumed over the backup path after {took:?}");
+        // 3 s path idle + 1 s, with 2 s of room for a busy machine (the wall clock runs here).
+        assert!(took <= Duration::from_secs(6), "resumed after {took:?}");
+        assert!(
+            conn.paths().iter().any(|p| p.is_selected() && is_backup_path(&p)),
+            "moved to the backup path"
+        );
+        send.finish().anyerr()?;
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
         client.close().await;
         server.close().await;
         Ok(())

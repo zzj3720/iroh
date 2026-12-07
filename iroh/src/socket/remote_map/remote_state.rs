@@ -235,6 +235,9 @@ struct State {
     /// ember: the paths put on `backup_timing`, with their keep-alive interval and idle timeout before it, given
     /// back as they become `Available`.
     slowed: FxHashMap<(ConnId, PathId), (Option<Duration>, Option<Duration>)>,
+    /// ember: `Backup` paths waiting to prove alive before entering [`Self::slowed`], storing
+    /// `path_stats.udp_rx.datagrams` when they entered `Backup`.
+    pending_slow: FxHashMap<(ConnId, PathId), u64>,
 }
 
 /// ember: how many of the last datagrams sent before a path was selected are kept for [`State::unanswered`].
@@ -285,6 +288,7 @@ impl RemoteStateActor {
                 relay_policies,
                 backup_timing,
                 slowed: Default::default(),
+                pending_slow: Default::default(),
             },
         };
         // ember: an actor started anew goes by the remote's disabled relays as they are.
@@ -529,6 +533,28 @@ impl RemoteStateActor {
                     (opening, lost, conn_state.relay_lost_total)
                 });
                 tx.send(stats).ok();
+            }
+            #[cfg(test)]
+            RemoteStateMessage::BackupTimingState(conn_stable_id, tx) => {
+                let conn_id = ConnId(conn_stable_id);
+                let out = self.connections.contains_key(&conn_id).then(|| {
+                    let pending: Vec<PathId> = self
+                        .state
+                        .pending_slow
+                        .keys()
+                        .filter(|(c, _)| *c == conn_id)
+                        .map(|(_, p)| *p)
+                        .collect();
+                    let slowed: Vec<PathId> = self
+                        .state
+                        .slowed
+                        .keys()
+                        .filter(|(c, _)| *c == conn_id)
+                        .map(|(_, p)| *p)
+                        .collect();
+                    (pending, slowed)
+                });
+                tx.send(out).ok();
             }
         }
     }
@@ -887,6 +913,7 @@ impl RemoteStateActor {
         );
 
         self.state.slowed.retain(|(conn, _), _| *conn != conn_id);
+        self.state.pending_slow.retain(|(conn, _), _| *conn != conn_id);
         if let Some(conn_state) = self.connections.remove(&conn_id) {
             self.state.metrics.num_conns_closed.inc();
             conn_state.path_state.close(closed);
@@ -1036,6 +1063,7 @@ impl RemoteStateActor {
             }
             NoqPathEvent::Abandoned { id, reason, .. } => {
                 self.state.slowed.remove(&(conn_id, id));
+                self.state.pending_slow.remove(&(conn_id, id));
                 // ember: a custom path given up before it opened: its id is lost for good (`CUSTOM_PATH_LOST_MAX`).
                 if conn_state.custom_opening.contains(&id) {
                     conn_state.custom_lost += 1;
@@ -1110,6 +1138,8 @@ impl RemoteStateActor {
                 }
             }
             NoqPathEvent::Discarded { id, path_stats, .. } => {
+                self.state.slowed.remove(&(conn_id, id));
+                self.state.pending_slow.remove(&(conn_id, id));
                 trace!(%id, ?path_stats, "path discarded");
             }
             NoqPathEvent::RemoteStatus { .. } | NoqPathEvent::ObservedAddr { .. } => {
@@ -1159,6 +1189,7 @@ impl RemoteStateActor {
         }
 
         self.apply_selected_path();
+        self.apply_pending_backup_timing();
         self.close_withdrawn_paths(&selection);
         self.ping_paths(&selection);
     }
@@ -1354,11 +1385,82 @@ impl RemoteStateActor {
 
                 // Set path status: The selected path becomes Available, all other paths become Backup.
                 self.state
-                    .set_path_status(*conn_id, conn_state, &path, path_remote);
+                    .set_path_status(*conn_id, &path, path_remote);
             }
 
             // Record the new selected path in the path watcher.
             conn_state.path_state.record_selected(&selected);
+        }
+    }
+
+    /// ember: checks `pending_slow` entries on the selection pass and slows a `Backup` path only once another
+    /// open `Available` path exists and `udp_rx.datagrams` strictly increased since it entered `Backup`.
+    fn apply_pending_backup_timing(&mut self) {
+        let Some((keep_alive, idle)) = self.state.backup_timing else {
+            return;
+        };
+        if self.state.pending_slow.is_empty() {
+            return;
+        }
+        let Some(selected) = self.state.selected_path.as_ref() else {
+            return;
+        };
+        let mut resolved = Vec::new();
+        for (&(conn_id, path_id), &marked_datagrams) in &self.state.pending_slow {
+            let Some(conn_state) = self.connections.get(&conn_id) else {
+                resolved.push((conn_id, path_id));
+                continue;
+            };
+            let Some(network_path) = conn_state.paths.get(&path_id) else {
+                resolved.push((conn_id, path_id));
+                continue;
+            };
+            let Some(conn) = conn_state.handle.upgrade() else {
+                resolved.push((conn_id, path_id));
+                continue;
+            };
+            let Some(path) = conn.path(path_id) else {
+                resolved.push((conn_id, path_id));
+                continue;
+            };
+            if self.state.path_status_for_addr(network_path) != PathStatus::Backup {
+                resolved.push((conn_id, path_id));
+                continue;
+            }
+            if network_path.is_relay() && !self.state.several_relays {
+                resolved.push((conn_id, path_id));
+                continue;
+            }
+            let has_fast = selected != network_path
+                && conn_state
+                    .paths
+                    .iter()
+                    .any(|(id, addr)| addr == selected && conn.path(*id).is_some());
+            if !has_fast {
+                continue;
+            }
+            let Some(stats) = conn.path_stats(path_id) else {
+                resolved.push((conn_id, path_id));
+                continue;
+            };
+            if stats.udp_rx.datagrams <= marked_datagrams {
+                continue;
+            }
+            resolved.push((conn_id, path_id));
+            let Ok(prev_keep_alive) = path.set_keep_alive_interval(Some(keep_alive)) else {
+                continue;
+            };
+            let Ok(prev_idle) = path.set_max_idle_timeout(Some(idle)) else {
+                path.set_keep_alive_interval(prev_keep_alive).ok();
+                continue;
+            };
+            trace!(%conn_id, %path_id, %network_path, "backup path proved alive; on slow timing");
+            self.state
+                .slowed
+                .insert((conn_id, path_id), (prev_keep_alive, prev_idle));
+        }
+        for key in resolved {
+            self.state.pending_slow.remove(&key);
         }
     }
 
@@ -1713,11 +1815,11 @@ impl State {
             debug!(?e, "failed to set relay path idle timeout");
         }
 
-        self.set_path_status(conn_id, conn_state, path, &network_path);
+        self.set_path_status(conn_id, path, &network_path);
         // ember: a path registered already in its status (no change for `set_path_status` to act on) gets its
-        // timing here, once.
+        // timing bookkeeping here, once.
         let status = self.path_status_for_addr(&network_path);
-        self.apply_backup_timing(conn_id, conn_state, path, &network_path, status);
+        self.apply_backup_timing(conn_id, path, &network_path, status);
         self.paths
             .insert_open_path(network_path.remote(), Source::Connection);
         Some(network_path)
@@ -1726,7 +1828,6 @@ impl State {
     fn set_path_status(
         &mut self,
         conn_id: ConnId,
-        conn_state: &ConnectionState,
         path: &noq::Path,
         network_path: &transports::FourTuple,
     ) {
@@ -1745,31 +1846,31 @@ impl State {
                     ?prev_status,
                 );
                 // ember: only on a real change: this runs on every selection pass (`PATH_RESELECT_INTERVAL`).
-                self.apply_backup_timing(conn_id, conn_state, path, network_path, status);
+                self.apply_backup_timing(conn_id, path, network_path, status);
             }
             Ok(_) => {}
         }
     }
 
-    /// ember: puts a `Backup` path on the slower keep-alive interval and idle timeout of `backup_timing`, and gives
-    /// an `Available` one back the timing it had before (pinging it at once, so it shows it works now).
+    /// ember: records/clears `Backup` slow-timing bookkeeping on status changes; never slows a path until it
+    /// proves alive.
     ///
-    /// Called only as a path is registered or its status really changes, never on every selection pass: noq's
-    /// `set_max_idle_timeout` re-arms the path's idle timer from now even with the same value, which would keep a
-    /// dead backup path from ever being given up. A path is not slowed where the connection has no other open path
-    /// that is `Available` (nothing fast to fall back from), nor a relay path of an endpoint on one relay, which
-    /// keeps its own `RELAY_PATH_MAX_IDLE_TIMEOUT`.
+    /// 只在路径刚证明自己活着的时刻调用空闲 setter (only invoke idle/keep-alive setters when the path has just
+    /// proved itself alive): calling `set_max_idle_timeout` immediately on `Available -> Backup` demotion or
+    /// registration would extend and re-arm noq's idle timer on a dead primary path, stalling in-flight failover.
+    /// Instead, entering `Backup` only records `pending_slow` with `udp_rx.datagrams`, and selection rounds
+    /// promote pending paths to `slowed` once another `Available` path exists and `udp_rx.datagrams` grows.
+    /// Entering `Available` restores fast timing and pings if already `slowed`, or cancels `pending_slow`.
     fn apply_backup_timing(
         &mut self,
         conn_id: ConnId,
-        conn_state: &ConnectionState,
         path: &noq::Path,
         network_path: &transports::FourTuple,
         status: PathStatus,
     ) {
-        let Some((keep_alive, idle)) = self.backup_timing else {
+        if self.backup_timing.is_none() {
             return;
-        };
+        }
         let key = (conn_id, path.id());
         match status {
             PathStatus::Backup => {
@@ -1779,48 +1880,17 @@ impl State {
                 if network_path.is_relay() && !self.several_relays {
                     return;
                 }
-                let has_fast = self.selected_path.as_ref().is_some_and(|selected| {
-                    selected != network_path && conn_state.paths.values().any(|addr| addr == selected)
-                });
-                if !has_fast {
-                    return;
+                if !self.pending_slow.contains_key(&key) {
+                    self.pending_slow.insert(key, path.stats().udp_rx.datagrams);
                 }
-                let Ok(prev_keep_alive) = path.set_keep_alive_interval(Some(keep_alive)) else {
-                    return;
-                };
-                let Ok(prev_idle) = path.set_max_idle_timeout(Some(idle)) else {
-                    return;
-                };
-                trace!(%conn_id, path_id = %path.id(), %network_path, "backup path on slow timing");
-                self.slowed.insert(key, (prev_keep_alive, prev_idle));
             }
             PathStatus::Available => {
+                self.pending_slow.remove(&key);
                 if let Some((prev_keep_alive, prev_idle)) = self.slowed.remove(&key) {
                     trace!(%conn_id, path_id = %path.id(), %network_path, "available path on fast timing");
                     path.set_keep_alive_interval(prev_keep_alive).ok();
                     path.set_max_idle_timeout(prev_idle).ok();
                     path.ping().ok();
-                }
-                // Backup paths registered on this connection before it had this Available one (the accepting side,
-                // a second connection to the remote) were left fast for want of it: slowed now, each once.
-                if self.selected_path.as_ref() == Some(network_path)
-                    && let Some(conn) = conn_state.handle.upgrade()
-                {
-                    let others: Vec<(PathId, transports::FourTuple)> = conn_state
-                        .paths
-                        .iter()
-                        .filter(|(id, addr)| {
-                            **id != path.id()
-                                && !self.slowed.contains_key(&(conn_id, **id))
-                                && self.path_status_for_addr(addr) == PathStatus::Backup
-                        })
-                        .map(|(id, addr)| (*id, addr.clone()))
-                        .collect();
-                    for (id, addr) in others {
-                        if let Some(other) = conn.path(id) {
-                            self.apply_backup_timing(conn_id, conn_state, &other, &addr, PathStatus::Backup);
-                        }
-                    }
                 }
             }
         }
@@ -2264,6 +2334,10 @@ pub(crate) enum RemoteStateMessage {
     #[cfg(test)]
     #[debug("RelayLossStats({_0}, {_1})")]
     RelayLossStats(usize, RelayUrl, oneshot::Sender<Option<(usize, u32, u32)>>),
+    /// ember: returns `(pending_slow, slowed)` path ids for `conn_stable_id` (tests).
+    #[cfg(test)]
+    #[debug("BackupTimingState({_0})")]
+    BackupTimingState(usize, oneshot::Sender<Option<(Vec<PathId>, Vec<PathId>)>>),
     /// ember: runs path selection this many times over at once, as `PATH_RESELECT_INTERVAL` does once (tests).
     #[cfg(test)]
     #[debug("ReplaySelection({_0})")]
@@ -2927,30 +3001,47 @@ mod selector_close_tests {
         state.paths.insert(ip_id, ip_addr.clone());
         state.paths.insert(custom_id, custom_addr.clone());
         actor.state.slowed.clear();
+        actor.state.pending_slow.clear();
         actor.state.selected_path = None;
         let ip_path = conn.path(ip_id).unwrap();
         let custom_path = conn.path(custom_id).unwrap();
-        let conn_state = &actor.connections[&conn_id];
 
-        // The backup path comes first: no Available path on the connection, nothing slowed.
-        actor.state.apply_backup_timing(conn_id, conn_state, &custom_path, &custom_addr, PathStatus::Backup);
+        // The backup path comes first: no Available path on the connection, recorded pending only, nothing slowed.
+        actor.state.apply_backup_timing(conn_id, &custom_path, &custom_addr, PathStatus::Backup);
+        actor.apply_pending_backup_timing();
         assert!(actor.state.slowed.is_empty(), "slowed with no Available path to fall back from");
-        // The Available path comes: the backup registered before it is slowed now.
+        assert!(actor.state.pending_slow.contains_key(&(conn_id, custom_id)));
+        // The Available path comes, but custom_path has not proved alive yet: still pending, not slowed.
         actor.state.selected_path = Some(ip_addr.clone());
-        actor.state.apply_backup_timing(conn_id, conn_state, &ip_path, &ip_addr, PathStatus::Available);
-        assert!(actor.state.slowed.contains_key(&(conn_id, custom_id)), "backup registered first left fast");
+        actor.state.apply_backup_timing(conn_id, &ip_path, &ip_addr, PathStatus::Available);
+        actor.apply_pending_backup_timing();
+        assert!(actor.state.slowed.is_empty(), "slowed before backup received new udp_rx");
+        // After a real packet exchange on custom_path, the selection pass slows it once.
+        let marked = actor.state.pending_slow[&(conn_id, custom_id)];
+        custom_path.ping().unwrap();
+        time::timeout(Duration::from_secs(5), async {
+            while custom_path.stats().udp_rx.datagrams <= marked {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("backup path received ping ack");
+        actor.apply_pending_backup_timing();
+        assert!(actor.state.slowed.contains_key(&(conn_id, custom_id)), "alive backup not slowed");
+        assert!(!actor.state.pending_slow.contains_key(&(conn_id, custom_id)));
         assert!(!actor.state.slowed.contains_key(&(conn_id, ip_id)));
         // Repeated, nothing changes (the timing is set once per path).
         let before = actor.state.slowed.clone();
         for _ in 0..60 {
-            actor.state.apply_backup_timing(conn_id, conn_state, &ip_path, &ip_addr, PathStatus::Available);
-            actor.state.apply_backup_timing(conn_id, conn_state, &custom_path, &custom_addr, PathStatus::Backup);
+            actor.state.apply_backup_timing(conn_id, &ip_path, &ip_addr, PathStatus::Available);
+            actor.state.apply_backup_timing(conn_id, &custom_path, &custom_addr, PathStatus::Backup);
+            actor.apply_pending_backup_timing();
         }
         assert_eq!(actor.state.slowed, before);
+        assert!(actor.state.pending_slow.is_empty());
         // Selected again, the backup gets its fast timing back.
         actor.state.selected_path = Some(custom_addr.clone());
-        actor.state.apply_backup_timing(conn_id, conn_state, &custom_path, &custom_addr, PathStatus::Available);
+        actor.state.apply_backup_timing(conn_id, &custom_path, &custom_addr, PathStatus::Available);
         assert!(!actor.state.slowed.contains_key(&(conn_id, custom_id)));
+        assert!(!actor.state.pending_slow.contains_key(&(conn_id, custom_id)));
         drop(client); drop(server);
         a.close().await; b.close().await;
     }

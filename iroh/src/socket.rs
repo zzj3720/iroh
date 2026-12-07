@@ -1586,6 +1586,22 @@ impl EndpointInner {
         rx.await.is_ok()
     }
 
+    /// ember: returns `(pending_slow, slowed)` path ids for `conn_stable_id` on `remote` (tests).
+    #[cfg(test)]
+    pub(crate) async fn backup_timing_state(
+        &self,
+        remote: EndpointId,
+        conn_stable_id: usize,
+    ) -> Option<(Vec<noq::PathId>, Vec<noq::PathId>)> {
+        let (tx, rx) = oneshot::channel();
+        self.remote_actors
+            .get(&remote)?
+            .send(RemoteStateMessage::BackupTimingState(conn_stable_id, tx))
+            .await
+            .ok()?;
+        rx.await.ok().flatten()
+    }
+
     /// ember: returns `(opening_for_relay, lost_for_relay, relay_lost_total)` for `conn_stable_id` on `remote` (tests).
     #[cfg(test)]
     pub(crate) async fn relay_loss_stats(

@@ -63,12 +63,12 @@ of still.fail's mesh) while keeping that failover.
 
 `Builder::backup_path_timing(keep_alive_interval, max_idle_timeout)` (off by default) gives each `Backup` path a slower
 keep-alive and idle timeout while its connection has another, `Available` path open; a path selected again gets its
-previous timing back and one PING at once. The timing is set only as a path is registered or its status really
-changes, never on the selection pass that runs every second: noq's `set_max_idle_timeout` re-arms the path's idle timer
-from now even with the same value, which would keep a dead backup path from ever being given up. Relay paths of an
-endpoint on one relay keep their own 30 s idle timeout and are not slowed. Backup paths registered before their
-connection had an `Available` path are slowed once it opens. `max_idle_timeout` is raised to at least twice
-`keep_alive_interval`.
+previous timing back and one PING at once. Entering `Backup` only records `pending_slow` with the path's
+`udp_rx.datagrams` and never touches the idle timer immediately (noq's `set_max_idle_timeout` re-arms the path's idle
+timer from now, which would extend a blackholed path demoted before its idle timeout); on selection passes, a pending
+`Backup` path is slowed only once another `Available` path exists and `udp_rx.datagrams` strictly increases, proving
+the path is alive. Relay paths of an endpoint on one relay keep their own 30 s idle timeout and are not slowed.
+`max_idle_timeout` is raised to at least twice `keep_alive_interval`.
 
 Per-remote disabled relay addresses (`Endpoint::set_disabled_relays`, `ConnectOptions::with_disabled_relays`) are
 shelved inside `RemotePathState` instead of erased: while disabled, no further datagrams are handed to relay transports

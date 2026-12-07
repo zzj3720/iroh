@@ -1593,4 +1593,302 @@ mod tests {
         server.close().await;
         Ok(())
     }
+
+    #[derive(Debug)]
+    struct SwitchableSelector {
+        preferred_transport: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl crate::socket::remote_map::PathSelector for SwitchableSelector {
+        fn select(
+            &self,
+            ctx: &crate::socket::remote_map::PathSelectionContext<'_>,
+        ) -> crate::socket::remote_map::PathSelection {
+            let want = self
+                .preferred_transport
+                .load(std::sync::atomic::Ordering::Acquire);
+            let mut selection = crate::socket::remote_map::PathSelection::none();
+            let mut fallback = None;
+            for psd in ctx.paths() {
+                if psd.stats().is_none_or(|stats| stats.same_path_rtt.is_none()) {
+                    continue;
+                }
+                if let crate::socket::transports::Addr::Custom(addr) = psd.network_path().remote()
+                    && addr.id() == want
+                {
+                    selection.set(&psd);
+                    return selection;
+                }
+                if fallback.is_none() {
+                    fallback = Some(psd);
+                }
+            }
+            if let Some(psd) = fallback {
+                selection.set(&psd);
+            }
+            selection
+        }
+    }
+
+    async fn demotable_backup_timing_pair(
+        primary: &TestNetwork,
+        backup: &TestNetwork,
+    ) -> Result<(
+        Endpoint,
+        Endpoint,
+        Router,
+        Connection,
+        Arc<std::sync::atomic::AtomicU64>,
+        noq::PathId,
+        noq::PathId,
+    )> {
+        let preferred = Arc::new(std::sync::atomic::AtomicU64::new(TEST_TRANSPORT_ID));
+        let build = |key: SecretKey,
+                     sel: Arc<dyn crate::socket::remote_map::PathSelector>|
+         -> Result<Builder> {
+            Ok(Endpoint::builder(presets::Minimal)
+                .secret_key(key.clone())
+                .clear_ip_transports()
+                .add_custom_transport(primary.create_transport(key.public())?)
+                .add_custom_transport(backup.create_transport(key.public())?)
+                .path_selector(sel)
+                .transport_config(
+                    crate::endpoint::QuicTransportConfig::builder()
+                        .default_path_keep_alive_interval(Duration::from_secs(1))
+                        .default_path_max_idle_timeout(Duration::from_secs(6))
+                        .build(),
+                )
+                .backup_path_timing(Duration::from_secs(5), Duration::from_secs(15)))
+        };
+        let s1 = SecretKey::generate();
+        let s2 = SecretKey::generate();
+        let client = build(
+            s1,
+            Arc::new(SwitchableSelector {
+                preferred_transport: preferred.clone(),
+            }),
+        )?
+        .bind()
+        .await?;
+        let server_sel = Arc::new(BiasedRttPathSelector::default().with_bias(
+            AddrKind::Custom(TEST_TRANSPORT_ID),
+            TransportBias::primary().with_rtt_advantage(Duration::from_secs(10)),
+        ));
+        let server = build(s2.clone(), server_sel)?.bind().await?;
+        let router = Router::builder(server.clone()).accept(ECHO_ALPN, Echo).spawn();
+        let addr = EndpointAddr::from_parts(
+            s2.public(),
+            [
+                TransportAddr::Custom(primary.custom_addr(s2.public())),
+                TransportAddr::Custom(backup.custom_addr(s2.public())),
+            ],
+        );
+        let conn = client.connect(addr, ECHO_ALPN).await?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !(conn.paths().iter().count() == 2 && is_custom_selected(&conn)) {
+                let _ = tokio::time::timeout(Duration::from_millis(300), verify_echo(&conn, b"settle"))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .anyerr()?;
+        let primary_id = conn
+            .paths()
+            .iter()
+            .find(|p| matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == TEST_TRANSPORT_ID))
+            .map(|p| p.id())
+            .expect("primary path");
+        let backup_id = conn
+            .paths()
+            .iter()
+            .find(is_backup_path)
+            .map(|p| p.id())
+            .expect("backup path");
+        // Wait until the live backup path proves alive and enters `slowed` before starting the test body.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some((_, slowed)) = client.backup_timing_state(server.id(), conn.stable_id()).await
+                    && slowed.contains(&backup_id)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .anyerr()?;
+        Ok((client, server, router, conn, preferred, primary_id, backup_id))
+    }
+
+    /// ember: when a slow-timed connection's selected path blackholes with unacked stream data and selection
+    /// demotes it (`Available -> Backup`) before `PATH_IDLE` (6 s, simulating `STALE_PATH_MS = 3 s < PATH_IDLE`),
+    /// demotion must not extend/re-arm its idle timeout: the old path is abandoned within `PATH_IDLE + 1 s`
+    /// and the stream resumes within 1 s afterwards.
+    #[tokio::test]
+    async fn blackholed_demoted_primary_abandons_and_resumes_within_path_idle() -> Result<()> {
+        let primary = TestNetwork::new();
+        let backup = TestNetwork::with_transport_id(BACKUP_TRANSPORT_ID);
+        let (client, server, router, conn, preferred, primary_id, _) =
+            demotable_backup_timing_pair(&primary, &backup).await?;
+        let (mut send, mut recv) = conn.open_bi().await.anyerr()?;
+        let mut buf = [0u8; 6];
+        send.write_all(b"before").await.anyerr()?;
+        tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut buf))
+            .await
+            .anyerr()?
+            .anyerr()?;
+        assert_eq!(&buf, b"before");
+
+        primary.set_dropping(true);
+        let blackhole_at = tokio::time::Instant::now();
+        send.write_all(b"after!").await.anyerr()?;
+
+        // Simulate STALE_PATH_MS = 3s < PATH_IDLE = 6s: demote primary before its idle timeout expires.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        preferred.store(BACKUP_TRANSPORT_ID, std::sync::atomic::Ordering::Release);
+        assert!(client.replay_path_selection(server.id(), 1).await);
+
+        let watch_conn = conn.clone();
+        let abandon_fut = async move {
+            loop {
+                if !watch_conn.paths().iter().any(|p| p.id() == primary_id) {
+                    return blackhole_at.elapsed();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let stream_fut = async move {
+            recv.read_exact(&mut buf).await.anyerr()?;
+            assert_eq!(&buf, b"after!");
+            Ok::<_, n0_error::AnyError>(blackhole_at.elapsed())
+        };
+        let (abandoned_elapsed, resumed_elapsed) =
+            tokio::time::timeout(Duration::from_secs(9), async {
+                tokio::join!(abandon_fut, stream_fut)
+            })
+            .await
+            .anyerr()?;
+        let resumed_elapsed = resumed_elapsed?;
+        println!(
+            "demoted blackhole: abandoned={abandoned_elapsed:?}, resumed={resumed_elapsed:?}"
+        );
+        assert!(
+            abandoned_elapsed <= Duration::from_secs(7),
+            "demoted blackhole abandoned after {abandoned_elapsed:?} (> PATH_IDLE 6s + 1s)"
+        );
+        assert!(
+            resumed_elapsed <= abandoned_elapsed + Duration::from_secs(1),
+            "stream resumed {resumed_elapsed:?} vs abandon {abandoned_elapsed:?} (> +1s)"
+        );
+        send.finish().anyerr()?;
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        client.close().await;
+        server.close().await;
+        Ok(())
+    }
+
+    /// ember: in the same pre-idle blackhole demotion scenario, the dead primary path must never enter `slowed`.
+    #[tokio::test]
+    async fn blackholed_demoted_primary_never_enters_slowed() -> Result<()> {
+        let primary = TestNetwork::new();
+        let backup = TestNetwork::with_transport_id(BACKUP_TRANSPORT_ID);
+        let (client, server, router, conn, preferred, primary_id, _) =
+            demotable_backup_timing_pair(&primary, &backup).await?;
+        let (mut send, mut recv) = conn.open_bi().await.anyerr()?;
+        let mut buf = [0u8; 6];
+        send.write_all(b"before").await.anyerr()?;
+        tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut buf))
+            .await
+            .anyerr()?
+            .anyerr()?;
+
+        primary.set_dropping(true);
+        send.write_all(b"after!").await.anyerr()?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        preferred.store(BACKUP_TRANSPORT_ID, std::sync::atomic::Ordering::Release);
+        assert!(client.replay_path_selection(server.id(), 1).await);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(9);
+        while tokio::time::Instant::now() < deadline {
+            let _ = client.replay_path_selection(server.id(), 1).await;
+            if let Some((_, slowed)) = client.backup_timing_state(server.id(), conn.stable_id()).await {
+                assert!(
+                    !slowed.contains(&primary_id),
+                    "dead demoted primary unexpectedly entered slowed: {slowed:?}"
+                );
+            }
+            if !conn.paths().iter().any(|p| p.id() == primary_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            !conn.paths().iter().any(|p| p.id() == primary_id),
+            "dead demoted primary was not abandoned within 9s"
+        );
+        if let Some((pending, slowed)) = client.backup_timing_state(server.id(), conn.stable_id()).await {
+            assert!(!pending.contains(&primary_id), "abandoned path still in pending_slow");
+            assert!(!slowed.contains(&primary_id), "abandoned path still in slowed");
+        }
+        tokio::time::timeout(Duration::from_secs(2), recv.read_exact(&mut buf))
+            .await
+            .anyerr()?
+            .anyerr()?;
+        assert_eq!(&buf, b"after!");
+        send.finish().anyerr()?;
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        client.close().await;
+        server.close().await;
+        Ok(())
+    }
+
+    /// ember: when a still-live `Available` path is demoted to `Backup` because a better path takes over,
+    /// it starts in `pending_slow` and enters `slowed` within 2 selection rounds once its packets prove it alive.
+    #[tokio::test]
+    async fn live_demoted_path_enters_slowed_within_two_selection_rounds() -> Result<()> {
+        let primary = TestNetwork::new();
+        let backup = TestNetwork::with_transport_id(BACKUP_TRANSPORT_ID);
+        let (client, server, router, conn, preferred, primary_id, _) =
+            demotable_backup_timing_pair(&primary, &backup).await?;
+        let (_, slowed0) = client
+            .backup_timing_state(server.id(), conn.stable_id())
+            .await
+            .expect("timing state");
+        assert!(!slowed0.contains(&primary_id), "available path was slowed before demotion");
+
+        preferred.store(BACKUP_TRANSPORT_ID, std::sync::atomic::Ordering::Release);
+        assert!(client.replay_path_selection(server.id(), 1).await);
+        let (pending1, slowed1) = client
+            .backup_timing_state(server.id(), conn.stable_id())
+            .await
+            .expect("timing state");
+        assert!(pending1.contains(&primary_id), "demoted path should start in pending_slow");
+        assert!(!slowed1.contains(&primary_id), "demoted path must not slow before new udp_rx");
+
+        // Within 2 PATH_RESELECT_INTERVAL (1s) rounds, fast 1s keep-alives prove primary alive and move it to slowed.
+        let entered = tokio::time::timeout(Duration::from_millis(2600), async {
+            loop {
+                if let Some((pending, slowed)) =
+                    client.backup_timing_state(server.id(), conn.stable_id()).await
+                    && slowed.contains(&primary_id)
+                {
+                    assert!(!pending.contains(&primary_id));
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(entered, "live demoted path did not enter slowed within 2 selection rounds");
+
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        client.close().await;
+        server.close().await;
+        Ok(())
+    }
 }

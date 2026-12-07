@@ -1353,6 +1353,16 @@ impl Endpoint {
         self.inner.replay_path_selection(remote, times).await
     }
 
+    /// ember: returns `(pending_slow, slowed)` path ids for `conn_stable_id` on `remote` (tests).
+    #[cfg(test)]
+    pub(crate) async fn backup_timing_state(
+        &self,
+        remote: EndpointId,
+        conn_stable_id: usize,
+    ) -> Option<(Vec<noq::PathId>, Vec<noq::PathId>)> {
+        self.inner.backup_timing_state(remote, conn_stable_id).await
+    }
+
     /// Returns the current [`EndpointAddr`].
     /// As long as the endpoint was able to bind to a network interface, some
     /// local addresses will be available.

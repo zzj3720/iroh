@@ -237,9 +237,9 @@ async fn new_connection_races_relays_despite_an_existing_selected_path() -> Resu
     Ok(())
 }
 
-/// ember: one endpoint's connections to 17 others through one relay (still.fail: a device and its stations, the
-/// workspace's own relay alone), each sending its whole initial window (256 KiB, as still.fail's) at once both ways, lose
-/// no packet. The relay's TCP connections lose nothing, so a packet lost is one dropped on the way: upstream's relay
+/// ember: one endpoint exchanges 128 KiB each way with 17 peers through one relay, with a 256 KiB initial window.
+/// Expect zero QUIC loss reports. Even over TCP, delayed acknowledgments can cause QUIC to declare a packet lost.
+/// Forwarding drops are one possible cause of loss reports. In the original burst test, upstream's relay
 /// transport queued 256 + 64 datagrams for all its connections, the relay server 512 for each client, while these
 /// bursts are some 1900 packets each way, and a connection's send past its task's cooperative budget was dropped
 /// (`test_relay_sender_sends_a_window_in_one_poll`); 15–20 % of the packets were lost.
@@ -249,7 +249,7 @@ async fn new_connection_races_relays_despite_an_existing_selected_path() -> Resu
 async fn many_connections_through_one_relay_lose_no_packets() -> Result {
     const PEERS: usize = 17;
     const BYTES: usize = 128 * 1024;
-    let (map, url, _relay) = run_relay_server_with(false).await?;
+    let (map, url, relay) = run_relay_server_with(false).await?;
     let bind = || {
         let mut cubic = noq_proto::congestion::CubicConfig::default();
         cubic.initial_window(256 * 1024);
@@ -331,6 +331,50 @@ async fn many_connections_through_one_relay_lose_no_packets() -> Result {
         held.push(conn);
     }
     println!("EMBER-RESULT packets lost: client {client_lost:?}, peers {peer_lost:?}");
+    if client_lost.iter().chain(&peer_lost).any(|&n| n != 0) {
+        let m = &relay.metrics().server;
+        println!(
+            "Relay snapshot (traffic may still be in flight): recv={} sent={} bytes_recv={} bytes_sent={} \
+             dropped={} no_client={} queue_full={} queue_expired={} write_failed={} udp_no_addr={} \
+             udp_too_large={} udp_send_failed={} queue_closed={} flush_failed={}",
+            m.send_packets_recv.get(),
+            m.send_packets_sent.get(),
+            m.bytes_recv.get(),
+            m.bytes_sent.get(),
+            m.send_packets_dropped.get(),
+            m.send_packets_dropped_no_client.get(),
+            m.send_packets_dropped_queue_full.get(),
+            m.send_packets_dropped_queue_expired.get(),
+            m.send_packets_dropped_write_failed.get(),
+            m.send_packets_dropped_udp_no_addr.get(),
+            m.send_packets_dropped_udp_too_large.get(),
+            m.send_packets_dropped_udp_send_failed.get(),
+            m.send_queue_closed.get(),
+            m.send_flush_failed.get(),
+        );
+        // These later snapshots can differ from the loss counts used by the assertion.
+        for (i, (client, peer)) in conns.iter().zip(&held).enumerate() {
+            for (side, conn) in [("client", client), ("peer", peer)] {
+                for (path, p) in conn.paths().iter().enumerate() {
+                    let s = p.stats();
+                    println!(
+                        "QUIC snapshot index={i} side={side} path={path} lost={} lost_bytes={} \
+                         spurious_congestion_events={} stream_tx={} stream_rx={} ack_tx={} ack_rx={} \
+                         path_ack_tx={} path_ack_rx={}",
+                        s.lost_packets,
+                        s.lost_bytes,
+                        s.spurious_congestion_events,
+                        s.frame_tx.stream,
+                        s.frame_rx.stream,
+                        s.frame_tx.acks,
+                        s.frame_rx.acks,
+                        s.frame_tx.path_acks,
+                        s.frame_rx.path_acks,
+                    );
+                }
+            }
+        }
+    }
     assert!(
         client_lost.iter().chain(&peer_lost).all(|&n| n == 0),
         "packets lost: client {client_lost:?}, peers {peer_lost:?}"

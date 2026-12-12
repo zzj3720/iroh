@@ -18,7 +18,10 @@ use crate::{
         relay::{Datagrams, Status},
         streams::BytesStreamSink,
     },
-    server::{client::SendError, metrics::Metrics},
+    server::{
+        client::SendError,
+        metrics::{DropReason, Metrics},
+    },
 };
 
 /// Registry of connected relay clients.
@@ -206,7 +209,7 @@ impl Clients {
     ) -> Result<(), ForwardPacketError> {
         let Some(client) = self.0.clients.get(&dst) else {
             debug!(dst = %dst.fmt_short(), "no connected client, dropped packet");
-            metrics.send_packets_dropped.inc();
+            metrics.record_send_drop(DropReason::NoClient);
             return Ok(());
         };
         match client.active.try_send_packet(src, data) {
@@ -220,8 +223,7 @@ impl Clients {
                     dst = %dst.fmt_short(),
                     "client too busy to receive packet, dropping packet"
                 );
-                // ember: counted as every other packet dropped is.
-                metrics.send_packets_dropped.inc();
+                metrics.record_send_drop(DropReason::QueueFull);
                 Err(ForwardPacketError::new(SendError::Full))
             }
             Err(TrySendError::Closed(_)) => {
@@ -229,6 +231,7 @@ impl Clients {
                     dst = %dst.fmt_short(),
                     "can no longer write to client, dropping message and pruning connection"
                 );
+                metrics.send_queue_closed.inc();
                 client.active.start_shutdown();
                 Err(ForwardPacketError::new(SendError::Closed))
             }
@@ -295,6 +298,66 @@ mod tests {
         config.write_timeout = Duration::from_secs(1);
         config.channel_capacity = 10;
         (config, Conn::test(client, protocol_version))
+    }
+
+    #[test]
+    fn forwarding_drops_are_exported() -> Result {
+        use iroh_metrics::{MetricsSource, Registry};
+
+        let metrics = crate::server::RelayMetrics::default();
+        let mut registry = Registry::default();
+        registry.register_all(&metrics);
+        let src = SecretKey::from_bytes(&[1; 32]).public();
+        let dst = SecretKey::from_bytes(&[2; 32]).public();
+        Clients::default().send_packet(dst, Datagrams::from(b"data"), src, &metrics.server)?;
+
+        let output = registry.encode_openmetrics_to_string().unwrap();
+        println!("{output}");
+        for sample in [
+            "relayserver_send_packets_dropped_total 1",
+            "relayserver_send_packets_dropped_no_client_total 1",
+            "relayserver_send_packets_dropped_queue_full_total 0",
+            "relayserver_send_packets_dropped_queue_expired_total 0",
+            "relayserver_send_packets_dropped_write_failed_total 0",
+            "relayserver_send_packets_dropped_udp_no_addr_total 0",
+            "relayserver_send_packets_dropped_udp_too_large_total 0",
+            "relayserver_send_packets_dropped_udp_send_failed_total 0",
+            "relayserver_send_queue_closed_total 0",
+            "relayserver_send_flush_failed_total 0",
+        ] {
+            assert!(
+                output.lines().any(|line| line == sample),
+                "missing {sample}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn closed_queue_is_counted_separately() -> Result {
+        let src = SecretKey::from_bytes(&[1; 32]).public();
+        let dst = SecretKey::from_bytes(&[2; 32]).public();
+        let (config, mut conn) = test_client_builder(dst);
+        let clients = Clients::default();
+        let metrics = Arc::new(Metrics::default());
+        clients.register(config, metrics.clone());
+
+        // Keep a stale entry after the actor exits so forwarding sees a closed queue.
+        let (_, state) = clients.0.clients.remove(&dst).unwrap();
+        state.active.start_shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(1), conn.next())
+            .await
+            .std_context("actor shutdown")?;
+        clients.0.clients.insert(dst, state);
+        assert!(
+            clients
+                .send_packet(dst, Datagrams::from(b"data"), src, &metrics)
+                .is_err()
+        );
+        assert_eq!(metrics.send_queue_closed.get(), 1);
+        metrics.assert_send_drops(0);
+        clients.shutdown().await;
+        Ok(())
     }
 
     #[tokio::test]

@@ -23,7 +23,8 @@ pub struct Metrics {
     #[metrics(help = "Number of bytes received.")]
     pub bytes_recv: Counter,
 
-    /// [`RelayToClientDatagram`] or [`RelayToClientDatagramBatch`] frames sent to a client.
+    /// [`RelayToClientDatagram`] or [`RelayToClientDatagramBatch`] frames successfully fed
+    /// to a WebSocket before the batch flush, or individual segments sent over UDP.
     ///
     /// [`RelayToClientDatagram`]: crate::protos::common::FrameType::RelayToClientDatagram
     /// [`RelayToClientDatagramBatch`]: crate::protos::common::FrameType::RelayToClientDatagramBatch
@@ -35,16 +36,30 @@ pub struct Metrics {
     /// [`ClientToRelayDatagramBatch`]: crate::protos::common::FrameType::ClientToRelayDatagramBatch
     #[metrics(help = "Number of 'send' packets received.")]
     pub send_packets_recv: Counter,
-    /// [`RelayToClientDatagram`] or [`RelayToClientDatagramBatch`] frames dropped instead of being
-    /// delivered to a client, because the recipient is not connected or writing to its stream failed.
-    ///
-    /// Note that frames dropped because the recipient's send queue is full or closed are not counted
-    /// here.
-    ///
-    /// [`RelayToClientDatagram`]: crate::protos::common::FrameType::RelayToClientDatagram
-    /// [`RelayToClientDatagramBatch`]: crate::protos::common::FrameType::RelayToClientDatagramBatch
+    /// ember: forwarding drops, split by reason below. Count one per frame until UDP
+    /// segmentation, then one per segment. Closed queues and failed batch flushes
+    /// are tracked separately and excluded from this total.
     #[metrics(help = "Number of 'send' packets dropped.")]
     pub send_packets_dropped: Counter,
+    /// Frames dropped because the destination is not connected.
+    pub send_packets_dropped_no_client: Counter,
+    /// Frames dropped because the destination's queue is full.
+    pub send_packets_dropped_queue_full: Counter,
+    /// Frames dropped after waiting too long in the destination's queue.
+    pub send_packets_dropped_queue_expired: Counter,
+    /// Frames dropped because feeding the WebSocket sink failed.
+    pub send_packets_dropped_write_failed: Counter,
+    /// Frames dropped before segmentation because the UDP peer has no known address.
+    pub send_packets_dropped_udp_no_addr: Counter,
+    /// UDP segments dropped because they exceed the relay's datagram size limit.
+    pub send_packets_dropped_udp_too_large: Counter,
+    /// UDP segments dropped because sending to the peer failed.
+    pub send_packets_dropped_udp_send_failed: Counter,
+
+    /// Forwarding attempts rejected by a closed destination queue.
+    pub send_queue_closed: Counter,
+    /// Failed WebSocket batch flushes. Frames fed to the sink already count as sent.
+    pub send_flush_failed: Counter,
 
     /// Intended to count sent frames other than datagrams, but currently unused (never incremented).
     #[metrics(help = "Number of packets sent that were not 'send' packets")]
@@ -209,7 +224,47 @@ pub struct Metrics {
     pub recv_bytes_gt1200: Counter,
 }
 
+/// ember: each forwarding drop counted in the original total has exactly one reason.
+#[derive(Debug)]
+pub(super) enum DropReason {
+    NoClient,
+    QueueFull,
+    QueueExpired,
+    WriteFailed,
+    UdpNoAddr,
+    UdpTooLarge,
+    UdpSendFailed,
+}
+
 impl Metrics {
+    #[inline]
+    pub(super) fn record_send_drop(&self, reason: DropReason) {
+        let counter = match reason {
+            DropReason::NoClient => &self.send_packets_dropped_no_client,
+            DropReason::QueueFull => &self.send_packets_dropped_queue_full,
+            DropReason::QueueExpired => &self.send_packets_dropped_queue_expired,
+            DropReason::WriteFailed => &self.send_packets_dropped_write_failed,
+            DropReason::UdpNoAddr => &self.send_packets_dropped_udp_no_addr,
+            DropReason::UdpTooLarge => &self.send_packets_dropped_udp_too_large,
+            DropReason::UdpSendFailed => &self.send_packets_dropped_udp_send_failed,
+        };
+        self.send_packets_dropped.inc();
+        counter.inc();
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_send_drops(&self, expected: u64) {
+        assert_eq!(self.send_packets_dropped.get(), expected);
+        let reasons = self.send_packets_dropped_no_client.get()
+            + self.send_packets_dropped_queue_full.get()
+            + self.send_packets_dropped_queue_expired.get()
+            + self.send_packets_dropped_write_failed.get()
+            + self.send_packets_dropped_udp_no_addr.get()
+            + self.send_packets_dropped_udp_too_large.get()
+            + self.send_packets_dropped_udp_send_failed.get();
+        assert_eq!(reasons, expected);
+    }
+
     /// ember: counts a datagram frame received from a client by the size of one datagram in it.
     pub(crate) fn record_recv_datagrams(&self, datagrams: &crate::protos::relay::Datagrams) {
         let len = datagrams.contents.len();

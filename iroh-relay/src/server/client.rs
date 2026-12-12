@@ -31,7 +31,7 @@ use crate::{
     server::{
         ConnectionId, OnDisconnectGuard,
         clients::Clients,
-        metrics::Metrics,
+        metrics::{DropReason, Metrics},
         streams::{RecvError as RelayRecvError, RelayedStream, SendError as RelaySendError},
         udp::UdpRegistration,
     },
@@ -453,7 +453,7 @@ where
                     for packet in send_packets_buf.drain(..) {
                         if packet.queued.elapsed() > MAX_PACKET_WAIT {
                             trace!("packet waited too long, dropping");
-                            self.metrics.send_packets_dropped.inc();
+                            self.metrics.record_send_drop(DropReason::QueueExpired);
                             continue;
                         }
                         if let Some(udp) = &mut self.udp {
@@ -467,7 +467,7 @@ where
                         };
                         // Fed, not flushed: the batch is flushed once below.
                         if let Err(err) = self.feed_frame(frame).await {
-                            self.metrics.send_packets_dropped.inc();
+                            self.metrics.record_send_drop(DropReason::WriteFailed);
                             return Err(e!(RunError::PacketSend, err));
                         }
                         fed = true;
@@ -476,10 +476,9 @@ where
                         }
                         self.metrics.send_packets_sent.inc();
                     }
-                    if fed {
-                        self.flush_frames()
-                            .await
-                            .map_err(|err| e!(RunError::PacketSend, err))?;
+                    if fed && let Err(err) = self.flush_frames().await {
+                        self.metrics.send_flush_failed.inc();
+                        return Err(e!(RunError::PacketSend, err));
                     }
                     continue;
                 }
@@ -889,6 +888,10 @@ mod tests {
         }
         let longest = waits.iter().max().copied().unwrap_or_default();
         info!(got = waits.len(), ?longest);
+        let expired = (SENT - waits.len()) as u64;
+        assert!(expired > 0);
+        assert_eq!(metrics.send_packets_dropped_queue_expired.get(), expired);
+        metrics.assert_send_drops(expired);
         assert!(!waits.is_empty(), "nothing came");
         assert!(
             longest <= Duration::from_secs(1),
@@ -951,14 +954,15 @@ mod tests {
             );
         }
         assert_eq!(metrics.send_packets_sent.get(), SENT as u64);
-        assert_eq!(metrics.send_packets_dropped.get(), 0);
+        metrics.assert_send_drops(0);
+        assert_eq!(metrics.send_queue_closed.get(), 0);
+        assert_eq!(metrics.send_flush_failed.get(), 0);
 
         clients.shutdown().await;
         Ok(())
     }
 
-    /// ember: a packet dropped because the client's queue is full is counted in `send_packets_dropped`, as every other
-    /// packet the relay drops is. Upstream did not count it.
+    /// ember: a full queue contributes to both the drop total and its own counter.
     #[tokio::test]
     #[traced_test]
     async fn test_full_queue_drops_are_counted() -> Result {
@@ -986,10 +990,58 @@ mod tests {
             })
             .count() as u64;
         assert_eq!(refused, 90);
-        assert_eq!(metrics.send_packets_dropped.get(), refused);
+        metrics.assert_send_drops(refused);
+        assert_eq!(metrics.send_packets_dropped_queue_full.get(), refused);
+        assert_eq!(metrics.send_queue_closed.get(), 0);
 
         clients.shutdown().await;
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_feed_drops_only_the_rejected_frame() {
+        let src = SecretKey::from_bytes(&[1; 32]).public();
+        let dst = SecretKey::from_bytes(&[2; 32]).public();
+        let (config, _conn) = test_client_builder(dst, ProtocolVersion::V2);
+        let metrics = Arc::new(Metrics::default());
+        let client = Client::new(config, &Clients::default(), metrics.clone());
+
+        // The sink rejects an empty frame. The actor exits without feeding the next one.
+        client.try_send_packet(src, Datagrams::from([])).unwrap();
+        client
+            .try_send_packet(src, Datagrams::from(b"data"))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), client.handle)
+            .await
+            .unwrap()
+            .unwrap();
+        metrics.assert_send_drops(1);
+        assert_eq!(metrics.send_packets_dropped_write_failed.get(), 1);
+        assert_eq!(metrics.send_packets_sent.get(), 0);
+        assert_eq!(metrics.send_flush_failed.get(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_flush_counts_one_batch_and_no_drops() {
+        let src = SecretKey::from_bytes(&[1; 32]).public();
+        let dst = SecretKey::from_bytes(&[2; 32]).public();
+        let (config, _conn) = test_client_builder(dst, ProtocolVersion::V2);
+        let metrics = Arc::new(Metrics::default());
+        let client = Client::new(config, &Clients::default(), metrics.clone());
+
+        // Both frames fit in the WebSocket buffer but not in the unread 1 KiB pipe.
+        for _ in 0..2 {
+            client
+                .try_send_packet(src, Datagrams::from([0; 800]))
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), client.handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(metrics.send_packets_sent.get(), 2);
+        assert_eq!(metrics.send_flush_failed.get(), 1);
+        metrics.assert_send_drops(0);
     }
 
     /// Test for versioned protocol: v1 client should receive V1Health frame.

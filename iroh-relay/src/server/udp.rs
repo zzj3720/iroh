@@ -18,7 +18,11 @@ use n0_future::task::AbortOnDropHandle;
 use tokio::{net::UdpSocket, sync::watch, time::Instant};
 use tracing::{Instrument, debug, info_span, trace};
 
-use super::{ClientRateLimit, clients::Clients, metrics::Metrics};
+use super::{
+    ClientRateLimit,
+    clients::Clients,
+    metrics::{DropReason, Metrics},
+};
 use crate::{
     KeyCache,
     protos::{
@@ -96,13 +100,13 @@ impl UdpRegistration {
     /// Sends `datagrams` from `src` to the client over UDP, never by its WebSocket.
     pub(crate) fn send(&mut self, src: &EndpointId, datagrams: &Datagrams, metrics: &Metrics) {
         let Some(addr) = self.peer.state.lock().expect("poisoned").addr else {
-            metrics.send_packets_dropped.inc();
+            metrics.record_send_drop(DropReason::UdpNoAddr);
             return;
         };
         let ecn = udp::ecn_byte(datagrams.ecn);
         for segment in udp::segments(&datagrams.contents, datagrams.segment_size) {
             if segment.len() > udp::MAX_UDP_DATAGRAM {
-                metrics.send_packets_dropped.inc();
+                metrics.record_send_drop(DropReason::UdpTooLarge);
                 continue;
             }
             udp::from_relay(&mut self.buf, src, ecn, segment);
@@ -114,7 +118,7 @@ impl UdpRegistration {
                 }
                 Err(err) => {
                     trace!("udp send: {err}");
-                    metrics.send_packets_dropped.inc();
+                    metrics.record_send_drop(DropReason::UdpSendFailed);
                 }
             }
         }
@@ -271,6 +275,45 @@ mod tests {
     use std::{num::NonZeroU32, time::Duration};
 
     use super::*;
+
+    #[tokio::test]
+    async fn udp_drops_count_frames_before_segmentation_and_segments_after() {
+        use std::num::NonZeroU16;
+
+        use iroh_base::SecretKey;
+
+        let metrics = Arc::new(Metrics::default());
+        let relay = UdpRelay::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            Clients::default(),
+            KeyCache::test(),
+            watch::channel(None).1,
+            metrics.clone(),
+        )
+        .await
+        .unwrap();
+        let src = SecretKey::from_bytes(&[1; 32]).public();
+        let dst = SecretKey::from_bytes(&[2; 32]).public();
+        let mut peer = relay.register(UdpRelay::new_token(), dst);
+        let mut batch = Datagrams::from([0; 2 * (udp::MAX_UDP_DATAGRAM + 1)]);
+        batch.segment_size = NonZeroU16::new((udp::MAX_UDP_DATAGRAM + 1) as u16);
+        peer.send(&src, &batch, &metrics);
+        assert_eq!(metrics.send_packets_dropped_udp_no_addr.get(), 1);
+        metrics.assert_send_drops(1);
+
+        // IPv6 destinations cannot be reached through this IPv4 socket.
+        peer.peer.state.lock().unwrap().addr = Some("[::1]:1234".parse().unwrap());
+        peer.send(&src, &batch, &metrics);
+        assert_eq!(metrics.send_packets_dropped_udp_too_large.get(), 2);
+        metrics.assert_send_drops(3);
+
+        batch.segment_size = NonZeroU16::new(udp::MAX_UDP_DATAGRAM as u16);
+        relay.socket.writable().await.unwrap();
+        peer.send(&src, &batch, &metrics);
+        assert_eq!(metrics.send_packets_dropped_udp_send_failed.get(), 3);
+        assert_eq!(metrics.send_packets_sent.get(), 0);
+        metrics.assert_send_drops(6);
+    }
 
     #[test]
     fn bucket_limits_like_the_websocket() {

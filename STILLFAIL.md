@@ -106,7 +106,8 @@ and hole-punched direct paths without extra DNS/STUN churn; if OS interfaces act
 full `handle_network_change`), and connected relay sockets (including WebSocket relays on `wasm_browser`) run a
 bounded RTT health check
 (`250 ms`–`1500 ms`, `1 s` if unmeasured) so healthy links are preserved without disruption while dead links fail
-fast. Across both modes, `wake` breaks actors out of `sleep_backoff` (up to 16 s), cancels stalled `run_dialing`
+fast. Periodic and network-change checks reuse a pending wake ping without replacing its nonce or deadline.
+Across both modes, `wake` breaks actors out of `sleep_backoff` (up to 16 s), cancels stalled `run_dialing`
 handshakes (up to 10 s), interrupts blocked `run_sending` writes (up to 15 s) via an out-of-band watch signal, and
 pings already-open QUIC paths over any wake-recovering home relay once it finishes reconnecting (without altering
 `relay_lost` or reopening closed paths).

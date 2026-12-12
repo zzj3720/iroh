@@ -1371,9 +1371,10 @@ impl ActiveRelayActor {
                     break Err(e!(RunError::PingTimeout));
                 }
                 _ = ping_interval.tick() => {
-                    let data = state.ping_tracker.new_ping();
-                    let fut = client_sink.send(ClientToRelayMsg::Ping(data));
-                    self.run_sending(fut, &mut state, &mut client_stream).await?;
+                    if let Some(ping) = regular_ping(&mut state.ping_tracker) {
+                        let fut = client_sink.send(ping);
+                        self.run_sending(fut, &mut state, &mut client_stream).await?;
+                    }
                 }
                 msg = self.inbox.recv() => {
                     let Some(msg) = msg else {
@@ -1458,9 +1459,10 @@ impl ActiveRelayActor {
                                     // ember: major network change keeps this socket when its local IP is still valid,
                                     // so notify `probe_now` here as well (`Err` branches reach `run` -> `trigger_probe_now`).
                                     self.trigger_probe_now();
-                                    let data = state.ping_tracker.new_ping();
-                                    let fut = client_sink.send(ClientToRelayMsg::Ping(data));
-                                    self.run_sending(fut, &mut state, &mut client_stream).await?;
+                                    if let Some(ping) = regular_ping(&mut state.ping_tracker) {
+                                        let fut = client_sink.send(ping);
+                                        self.run_sending(fut, &mut state, &mut client_stream).await?;
+                                    }
                                 }
                                 Some(_) => break Err(e!(RunError::LocalIpInvalid)),
                                 None => break Err(e!(RunError::LocalAddrMissing)),
@@ -1783,6 +1785,11 @@ impl ActiveRelayActor {
         };
         res.map_err(|err| state.map_err(err))
     }
+}
+
+/// ember: periodic ticks and network changes share a pending wake probe and its deadline.
+fn regular_ping(tracker: &mut PingTracker) -> Option<ClientToRelayMsg> {
+    tracker.new_ping_unless_bounded().map(ClientToRelayMsg::Ping)
 }
 
 /// Shared state when the [`ActiveRelayActor`] is connected to a relay server.
@@ -3808,6 +3815,64 @@ mod tests {
 
         let res = tokio::time::timeout(Duration::from_secs(10), tracker.timeout()).await;
         assert!(res.is_err(), "ping timeout should only happen once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn regular_ping_preserves_wake_deadline() {
+        use super::{
+            ClientToRelayMsg, WAKE_PING_MAX_TIMEOUT, WAKE_PING_MIN_TIMEOUT,
+            WAKE_PING_UNMEASURED_TIMEOUT, regular_ping,
+        };
+
+        let mut tracker = PingTracker::default();
+        let wake = |tracker: &mut PingTracker| {
+            tracker.new_ping_bounded(
+                WAKE_PING_MIN_TIMEOUT,
+                WAKE_PING_MAX_TIMEOUT,
+                WAKE_PING_UNMEASURED_TIMEOUT,
+            )
+        };
+        assert!(matches!(
+            regular_ping(&mut tracker),
+            Some(ClientToRelayMsg::Ping(_))
+        ));
+        let nonce = wake(&mut tracker);
+        let mut wrong = nonce;
+        wrong[0] ^= 1;
+        tracker.pong_received(wrong);
+        assert!(
+            regular_ping(&mut tracker).is_none(),
+            "wrong pong must not release the wake ping"
+        );
+
+        // A tick may be ready before the actor polls the expired timeout.
+        let margin = Duration::from_millis(1);
+        tokio::time::advance(WAKE_PING_UNMEASURED_TIMEOUT - margin).await;
+        assert!(n0_future::future::now_or_never(tracker.timeout()).is_none());
+        assert!(regular_ping(&mut tracker).is_none());
+        tokio::time::advance(2 * margin).await;
+        assert!(
+            regular_ping(&mut tracker).is_none(),
+            "expired ping still owns its timeout"
+        );
+        let now = tokio::time::Instant::now();
+        tokio::time::timeout(margin, tracker.timeout())
+            .await
+            .expect("wake timeout must fire without another advance");
+        assert_eq!(
+            tokio::time::Instant::now(),
+            now,
+            "original deadline must have elapsed"
+        );
+        assert!(regular_ping(&mut tracker).is_some());
+
+        let nonce = wake(&mut tracker);
+        assert!(regular_ping(&mut tracker).is_none());
+        tracker.pong_received(nonce);
+        assert!(
+            regular_ping(&mut tracker).is_some(),
+            "matching pong releases the wake ping"
+        );
     }
 
     #[test]

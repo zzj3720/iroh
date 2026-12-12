@@ -5453,7 +5453,7 @@ mod tests {
     /// ember: `wake_signal` immediately interrupts a blocked `run_sending` call on `reconnect = true`
     /// (`RunError::Reconnect`) and tightens the send deadline on `reconnect = false` (`SendTimeout`
     /// at bounded wake timeout instead of `PING_INTERVAL = 15s`).
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn wake_signal_interrupts_blocked_run_sending() -> Result {
         use super::{ConnectedRelayState, RelayConnectionError, RunError, WAKE_PING_UNMEASURED_TIMEOUT};
 
@@ -5513,6 +5513,9 @@ mod tests {
             measure: None,
             test_pong: None,
         };
+
+        // ember: complete the real relay handshake before virtual time can advance its timeout.
+        tokio::time::pause();
 
         // 1) `reconnect = false` tightens the 15s send timeout to WAKE_PING_UNMEASURED_TIMEOUT (1s).
         let started = tokio::time::Instant::now();

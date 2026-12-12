@@ -2859,10 +2859,14 @@ mod selector_close_tests {
         let a_key = iroh_base::SecretKey::from_bytes(&[21; 32]);
         let b_key = iroh_base::SecretKey::from_bytes(&[22; 32]);
         let a = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap()
             .secret_key(a_key.clone()).alpns(vec![b"retire".to_vec()])
             .add_custom_transport(network.create_transport(a_key.public()).unwrap())
             .path_selector(capture.clone()).bind().await.unwrap();
         let b = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap()
             .secret_key(b_key.clone()).alpns(vec![b"retire".to_vec()])
             .add_custom_transport(network.create_transport(b_key.public()).unwrap())
             .path_selector(Arc::new(CapturePaths::default())).bind().await.unwrap();

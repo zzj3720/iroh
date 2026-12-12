@@ -9,7 +9,7 @@ const MIN_HEALTH_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Tracks pings on a single relay connection.
 ///
-/// Only the last ping needs is useful, any previously sent ping is forgotten and ignored.
+/// Only the last ping is tracked. Starting a new ping replaces the previous one.
 #[derive(Debug)]
 pub struct PingTracker {
     inner: Option<PingInner>,
@@ -23,6 +23,7 @@ struct PingInner {
     data: [u8; 8],
     deadline: Instant,
     sent_at: Instant,
+    bounded: bool,
 }
 
 impl Default for PingTracker {
@@ -52,6 +53,16 @@ impl PingTracker {
         self.new_ping_with_timeout(timeout)
     }
 
+    /// ember: starts a regular ping unless a bounded ping is still pending.
+    ///
+    /// Even an expired ping stays pending until its timeout is polled or its pong arrives.
+    pub fn new_ping_unless_bounded(&mut self) -> Option<[u8; 8]> {
+        if self.inner.as_ref().is_some_and(|ping| ping.bounded) {
+            return None;
+        }
+        Some(self.new_ping())
+    }
+
     /// ember: starts a new ping with an RTT-based timeout bounded to `[min_timeout, max_timeout]`,
     /// falling back to `unmeasured_timeout` when no RTT has been observed yet.
     pub fn new_ping_bounded(
@@ -61,11 +72,15 @@ impl PingTracker {
         unmeasured_timeout: Duration,
     ) -> [u8; 8] {
         let timeout = self.bounded_timeout(min_timeout, max_timeout, unmeasured_timeout);
-        self.new_ping_with_timeout(timeout)
+        self.start_ping(timeout, true)
     }
 
     /// Starts a new ping with a custom timeout.
     pub fn new_ping_with_timeout(&mut self, timeout: Duration) -> [u8; 8] {
+        self.start_ping(timeout, false)
+    }
+
+    fn start_ping(&mut self, timeout: Duration, bounded: bool) -> [u8; 8] {
         let ping_data = rand::random();
         let now = Instant::now();
         debug!(data = ?ping_data, "Sending ping to relay server.");
@@ -73,6 +88,7 @@ impl PingTracker {
             data: ping_data,
             deadline: now + timeout,
             sent_at: now,
+            bounded,
         });
         ping_data
     }

@@ -268,10 +268,12 @@ impl Builder {
 
         let metrics = EndpointMetrics::default();
 
-        let tls_config = self
-            .ca_tls_config
-            .unwrap_or_default()
-            .client_config(crypto_provider)
+        let ca_tls_config = self.ca_tls_config.unwrap_or_default();
+        let tls_config = ca_tls_config
+            .client_config(crypto_provider.clone())
+            .map_err(|err| e!(BindError::InvalidCaRootConfig, err))?;
+        #[cfg(not(wasm_browser))]
+        let qad_tls_config = iroh_relay::quic::qad_client_config(&ca_tls_config, crypto_provider)
             .map_err(|err| e!(BindError::InvalidCaRootConfig, err))?;
 
         let sock_opts = socket::Options {
@@ -287,6 +289,8 @@ impl Builder {
             dns_resolver,
             server_config,
             tls_config,
+            #[cfg(not(wasm_browser))]
+            qad_tls_config,
             metrics,
             hooks: self.hooks,
             path_selector: self.path_selector,

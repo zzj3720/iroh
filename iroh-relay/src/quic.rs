@@ -13,6 +13,50 @@ pub const QUIC_ADDR_DISC_CLOSE_CODE: VarInt = VarInt::from_u32(1);
 /// Endpoint close reason
 pub const QUIC_ADDR_DISC_CLOSE_REASON: &[u8] = b"finished";
 
+fn is_pq_kx_group(group: rustls::NamedGroup) -> bool {
+    matches!(
+        group,
+        rustls::NamedGroup::MLKEM512
+            | rustls::NamedGroup::MLKEM768
+            | rustls::NamedGroup::MLKEM1024
+            | rustls::NamedGroup::secp256r1MLKEM768
+            | rustls::NamedGroup::X25519MLKEM768
+    ) || format!("{group:?}").contains("MLKEM")
+}
+
+/// Returns a copy of `provider` with post-quantum and hybrid key exchange groups removed so
+/// QAD's initial TLS ClientHello fits in a single UDP datagram.
+///
+/// Falls back to `provider` unchanged if filtering would leave `kx_groups` empty or if no
+/// post-quantum/hybrid groups were present.
+// ember: QAD only reflects the observed `IP:port` (no payload); keep PQ on business QUIC
+// connections while avoiding ~2.4 KB two-packet PQ ClientHellos on QAD probes.
+pub fn classical_kx_provider(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Arc<rustls::crypto::CryptoProvider> {
+    let classical: Vec<_> = provider
+        .kx_groups
+        .iter()
+        .copied()
+        .filter(|g| !is_pq_kx_group(g.name()))
+        .collect();
+    if classical.is_empty() || classical.len() == provider.kx_groups.len() {
+        return provider;
+    }
+    let mut filtered = (*provider).clone();
+    filtered.kx_groups = classical;
+    Arc::new(filtered)
+}
+
+/// Builds a [`rustls::ClientConfig`] for QAD using [`classical_kx_provider`] while preserving
+/// the certificate verification policy from `ca_tls_config`.
+pub fn qad_client_config(
+    ca_tls_config: &crate::tls::CaTlsConfig,
+    crypto_provider: Arc<rustls::crypto::CryptoProvider>,
+) -> std::io::Result<rustls::ClientConfig> {
+    ca_tls_config.client_config(classical_kx_provider(crypto_provider))
+}
+
 #[cfg(feature = "server")]
 pub(crate) mod server {
     use n0_error::e;
@@ -554,5 +598,152 @@ mod tests {
             .std_context("server task")??;
 
         Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    #[cfg(feature = "test-utils")]
+    async fn test_qad_classical_kx_filters_pq_and_handshakes() -> Result {
+        use rustls::crypto::{ActiveKeyExchange, SupportedKxGroup};
+
+        use super::server::QuicServer;
+
+        #[derive(Debug)]
+        struct FakePqGroup(rustls::NamedGroup);
+
+        impl SupportedKxGroup for FakePqGroup {
+            fn start(&self) -> std::result::Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
+                panic!("QAD must not start a PQ key exchange group")
+            }
+
+            fn name(&self) -> rustls::NamedGroup {
+                self.0
+            }
+        }
+
+        static PQ_X25519_MLKEM768: FakePqGroup = FakePqGroup(rustls::NamedGroup::X25519MLKEM768);
+        static PQ_MLKEM768: FakePqGroup = FakePqGroup(rustls::NamedGroup::MLKEM768);
+
+        let base = crate::tls::default_provider();
+        let mut pq_first = (*base).clone();
+        pq_first.kx_groups.insert(0, &PQ_X25519_MLKEM768);
+        pq_first.kx_groups.insert(1, &PQ_MLKEM768);
+        let pq_provider = Arc::new(pq_first);
+
+        // Filtering removes PQ/hybrid groups and leaves classical groups first.
+        let filtered = classical_kx_provider(pq_provider.clone());
+        assert!(!filtered.kx_groups.is_empty());
+        assert!(
+            filtered
+                .kx_groups
+                .iter()
+                .all(|g| !is_pq_kx_group(g.name())),
+            "PQ groups must be stripped from QAD provider: {:?}",
+            filtered
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(filtered.kx_groups[0].name(), base.kx_groups[0].name());
+
+        // Safe fallback when a provider contains only PQ groups (never empty / no panic).
+        let mut pq_only = (*base).clone();
+        pq_only.kx_groups = vec![&PQ_X25519_MLKEM768];
+        let pq_only = Arc::new(pq_only);
+        let fallback = classical_kx_provider(pq_only.clone());
+        assert!(Arc::ptr_eq(&fallback, &pq_only));
+
+        // Build QAD client config from the PQ-first provider and complete a real QAD handshake.
+        let qad_tls = qad_client_config(
+            &crate::tls::CaTlsConfig::insecure_skip_verify(),
+            pq_provider,
+        )
+        .std_context("qad_client_config")?;
+        assert!(
+            qad_tls
+                .crypto_provider()
+                .kx_groups
+                .iter()
+                .all(|g| !is_pq_kx_group(g.name()))
+        );
+
+        let host: Ipv4Addr = "127.0.0.1".parse().unwrap();
+        let (_, server_config) = super::super::server::testing::self_signed_tls_certs_and_config();
+        let quic_server =
+            QuicServer::spawn(SocketAddr::new(host.into(), 0), server_config, Default::default())?;
+
+        let client_endpoint =
+            noq::Endpoint::client(SocketAddr::new(host.into(), 0)).std_context("client")?;
+        let client_addr = client_endpoint.local_addr().std_context("local addr")?;
+        let quic_client = QuicClient::new(client_endpoint.clone(), qad_tls);
+
+        let (addr, _latency) = quic_client
+            .get_addr_and_latency(quic_server.bind_addr(), &host.to_string())
+            .await?;
+
+        client_endpoint.wait_idle().await;
+        quic_server.shutdown().await;
+
+        assert_eq!(client_addr, addr);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, with_crypto_provider))]
+mod classical_kx_tests {
+    use rustls::crypto::{ActiveKeyExchange, SupportedKxGroup};
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct FakePqGroup(rustls::NamedGroup);
+
+    impl SupportedKxGroup for FakePqGroup {
+        fn start(&self) -> std::result::Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
+            panic!("QAD must not start a PQ key exchange group")
+        }
+
+        fn name(&self) -> rustls::NamedGroup {
+            self.0
+        }
+    }
+
+    static PQ_X25519_MLKEM768: FakePqGroup = FakePqGroup(rustls::NamedGroup::X25519MLKEM768);
+    static PQ_SECP256R1_MLKEM768: FakePqGroup =
+        FakePqGroup(rustls::NamedGroup::secp256r1MLKEM768);
+
+    #[test]
+    fn classical_kx_provider_strips_pq_and_falls_back_safely() {
+        let base = crate::tls::default_provider();
+        let mut pq_first = (*base).clone();
+        pq_first.kx_groups.insert(0, &PQ_X25519_MLKEM768);
+        pq_first.kx_groups.insert(1, &PQ_SECP256R1_MLKEM768);
+        let pq_provider = Arc::new(pq_first);
+
+        let filtered = classical_kx_provider(pq_provider.clone());
+        assert!(!filtered.kx_groups.is_empty());
+        assert!(filtered.kx_groups.iter().all(|g| !is_pq_kx_group(g.name())));
+        assert_eq!(filtered.kx_groups[0].name(), base.kx_groups[0].name());
+
+        // Provider with only PQ groups falls back unchanged instead of panicking or emptying.
+        let mut pq_only = (*base).clone();
+        pq_only.kx_groups = vec![&PQ_X25519_MLKEM768];
+        let pq_only = Arc::new(pq_only);
+        assert!(Arc::ptr_eq(&classical_kx_provider(pq_only.clone()), &pq_only));
+
+        // qad_client_config preserves custom/insecure verifier while using classical KX.
+        let qad_tls = qad_client_config(
+            &crate::tls::CaTlsConfig::insecure_skip_verify(),
+            pq_provider,
+        )
+        .expect("qad_client_config");
+        assert!(
+            qad_tls
+                .crypto_provider()
+                .kx_groups
+                .iter()
+                .all(|g| !is_pq_kx_group(g.name()))
+        );
     }
 }

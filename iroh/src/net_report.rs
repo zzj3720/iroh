@@ -131,6 +131,26 @@ impl Default for NetReportConfig {
 
 const FULL_REPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const ENOUGH_ENDPOINTS: usize = 3;
+#[cfg(not(wasm_browser))]
+const QAD_FAIL_BACKOFF_INITIAL: Duration = Duration::from_secs(30);
+#[cfg(not(wasm_browser))]
+const QAD_FAIL_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+
+#[cfg(not(wasm_browser))]
+#[derive(Debug, Clone, Copy)]
+struct QadBackoff {
+    delay: Duration,
+    next_at: Instant,
+}
+
+#[cfg(not(wasm_browser))]
+fn relay_quic_snapshot(relay_map: &RelayMap) -> BTreeMap<RelayUrl, Option<u16>> {
+    relay_map
+        .relays::<Vec<_>>()
+        .into_iter()
+        .map(|r| (r.url.clone(), r.quic.as_ref().map(|q| q.port)))
+        .collect()
+}
 
 /// Client to run net_reports.
 #[derive(Debug)]
@@ -142,6 +162,10 @@ pub(crate) struct Client {
     relay_map: RelayMap,
     #[cfg(not(wasm_browser))]
     qad_conns: QadConns,
+    #[cfg(not(wasm_browser))]
+    qad_backoff: BTreeMap<(RelayUrl, bool), QadBackoff>,
+    #[cfg(not(wasm_browser))]
+    last_relay_quic: BTreeMap<RelayUrl, Option<u16>>,
     #[cfg(not(wasm_browser))]
     tls_config: rustls::ClientConfig,
     /// Whether to check for captive portals.
@@ -274,6 +298,9 @@ impl Client {
             dns_resolver,
         };
 
+        #[cfg(not(wasm_browser))]
+        let last_relay_quic = relay_quic_snapshot(&relay_map);
+
         Client {
             #[cfg(not(wasm_browser))]
             socket_state,
@@ -283,6 +310,10 @@ impl Client {
             relay_map,
             #[cfg(not(wasm_browser))]
             qad_conns: QadConns::default(),
+            #[cfg(not(wasm_browser))]
+            qad_backoff: BTreeMap::new(),
+            #[cfg(not(wasm_browser))]
+            last_relay_quic,
             #[cfg(not(wasm_browser))]
             tls_config: opts.tls_config,
             captive_portal_check: opts.user_config.captive_portal_check,
@@ -355,7 +386,7 @@ impl Client {
             .spawn_qad_probes(
                 &if_state,
                 enough_relays,
-                do_full,
+                is_major,
                 shutdown_token.child_token(),
             )
             .await;
@@ -439,11 +470,39 @@ impl Client {
     }
 
     #[cfg(not(wasm_browser))]
+    fn qad_backoff_active(&self, url: &RelayUrl, is_v6: bool, now: Instant) -> bool {
+        self.qad_backoff
+            .get(&(url.clone(), is_v6))
+            .is_some_and(|b| now < b.next_at)
+    }
+
+    #[cfg(not(wasm_browser))]
+    fn record_qad_success(&mut self, url: &RelayUrl, is_v6: bool) {
+        self.qad_backoff.remove(&(url.clone(), is_v6));
+    }
+
+    #[cfg(not(wasm_browser))]
+    fn record_qad_failure(&mut self, url: RelayUrl, is_v6: bool, now: Instant) {
+        let delay = match self.qad_backoff.get(&(url.clone(), is_v6)) {
+            Some(prev) => prev.delay.saturating_mul(2).min(QAD_FAIL_BACKOFF_MAX),
+            None => QAD_FAIL_BACKOFF_INITIAL,
+        };
+        trace!(%url, is_v6, ?delay, "backing off QAD probe");
+        self.qad_backoff.insert(
+            (url, is_v6),
+            QadBackoff {
+                delay,
+                next_at: now + delay,
+            },
+        );
+    }
+
+    #[cfg(not(wasm_browser))]
     async fn spawn_qad_probes(
         &mut self,
         if_state: &IfStateDetails,
         enough_relays: usize,
-        do_full: bool,
+        is_major: bool,
         shutdown_token: CancellationToken,
     ) -> Vec<ProbeReport> {
         use tracing::{Instrument, info_span};
@@ -452,9 +511,33 @@ impl Client {
             return Vec::new();
         };
 
-        if do_full {
-            // clear out existing connections if we are doing a full reset
+        let current_relay_quic = relay_quic_snapshot(&self.relay_map);
+        let relay_map_changed = current_relay_quic != self.last_relay_quic;
+        if relay_map_changed {
+            // ember: reset QAD failure backoff when the relay map or QUIC ports change.
+            let prev_relay_quic = std::mem::replace(&mut self.last_relay_quic, current_relay_quic);
+            self.qad_backoff.clear();
+            if let Some((url, _)) = &self.qad_conns.v4
+                && self.last_relay_quic.get(url) != prev_relay_quic.get(url)
+                && let Some((_, conn)) = self.qad_conns.v4.take()
+            {
+                conn.conn
+                    .close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
+            }
+            if let Some((url, _)) = &self.qad_conns.v6
+                && self.last_relay_quic.get(url) != prev_relay_quic.get(url)
+                && let Some((_, conn)) = self.qad_conns.v6.take()
+            {
+                conn.conn
+                    .close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
+            }
+        }
+
+        if is_major {
+            // ember: only tear down live QAD connections and reset backoff on a major network
+            // or relay-map change; periodic full reports reuse healthy keep-alive connections.
             self.qad_conns.clear();
+            self.qad_backoff.clear();
         }
 
         if let Some((url, conn)) = &self.qad_conns.v4 {
@@ -474,8 +557,8 @@ impl Client {
 
         let v4_report = self.qad_conns.current_v4();
         let v6_report = self.qad_conns.current_v6();
-        let needs_v4_probe = v4_report.is_none();
-        let needs_v6_probe = v6_report.is_some() != if_state.have_v6;
+        let needs_v4_probe = if_state.have_v4 && v4_report.is_none();
+        let needs_v6_probe = if_state.have_v6 && v6_report.is_none();
 
         let mut reports = Vec::new();
 
@@ -495,45 +578,69 @@ impl Client {
         // TODO: randomize choice?
         const MAX_RELAYS: usize = 5;
 
+        let now = Instant::now();
         let mut v4_buf = JoinSet::new();
         let cancel_v4 = shutdown_token.child_token();
         let mut v6_buf = JoinSet::new();
         let cancel_v6 = shutdown_token.child_token();
 
         let relays = self.relay_map.relays::<Vec<_>>();
-        for relay in relays.into_iter().take(MAX_RELAYS) {
-            if if_state.have_v4 && needs_v4_probe {
+        // ember: filter out relays without QAD (`quic.is_none()`) and those currently in
+        // failure backoff *before* taking `MAX_RELAYS` so non-QAD or unreachable relays cannot
+        // starve reachable QAD relays further down the map.
+        if needs_v4_probe {
+            for relay in relays
+                .iter()
+                .filter(|r| r.quic.is_some() && !self.qad_backoff_active(&r.url, false, now))
+                .take(MAX_RELAYS)
+            {
                 trace!(?relay.url, "v4 QAD probe starting");
                 let relay = relay.clone();
                 let dns_resolver = self.socket_state.dns_resolver.clone();
                 let quic_client = quic_client.clone();
                 let relay_url = relay.url.clone();
+                let url_for_res = relay_url.clone();
+                let task_token = cancel_v4.child_token();
                 let inner_token = cancel_v4.child_token();
                 v4_buf.spawn(
-                    cancel_v4
-                        .child_token()
-                        .run_until_cancelled_owned(time::timeout(
-                            PROBES_TIMEOUT,
-                            run_probe_v4(relay, quic_client, dns_resolver, inner_token),
-                        ))
-                        .instrument(info_span!("QADv4", %relay_url)),
+                    async move {
+                        let res = task_token
+                            .run_until_cancelled_owned(time::timeout(
+                                PROBES_TIMEOUT,
+                                run_probe_v4(relay, quic_client, dns_resolver, inner_token),
+                            ))
+                            .await;
+                        (url_for_res, res)
+                    }
+                    .instrument(info_span!("QADv4", %relay_url)),
                 );
             }
-            if if_state.have_v6 && needs_v6_probe {
+        }
+        if needs_v6_probe {
+            for relay in relays
+                .iter()
+                .filter(|r| r.quic.is_some() && !self.qad_backoff_active(&r.url, true, now))
+                .take(MAX_RELAYS)
+            {
                 trace!(?relay.url, "v6 QAD probe starting");
                 let relay = relay.clone();
                 let dns_resolver = self.socket_state.dns_resolver.clone();
                 let quic_client = quic_client.clone();
                 let relay_url = relay.url.clone();
+                let url_for_res = relay_url.clone();
+                let task_token = cancel_v6.child_token();
                 let inner_token = cancel_v6.child_token();
                 v6_buf.spawn(
-                    cancel_v6
-                        .child_token()
-                        .run_until_cancelled_owned(time::timeout(
-                            PROBES_TIMEOUT,
-                            run_probe_v6(relay, quic_client, dns_resolver, inner_token),
-                        ))
-                        .instrument(info_span!("QADv6", %relay_url)),
+                    async move {
+                        let res = task_token
+                            .run_until_cancelled_owned(time::timeout(
+                                PROBES_TIMEOUT,
+                                run_probe_v6(relay, quic_client, dns_resolver, inner_token),
+                            ))
+                            .await;
+                        (url_for_res, res)
+                    }
+                    .instrument(info_span!("QADv6", %relay_url)),
                 );
             }
         }
@@ -570,11 +677,11 @@ impl Client {
                     let _guard = span.enter();
                     ipv4_pending = false;
                     match val {
-                        Some(Ok(Some(Ok(res)))) => {
+                        Some(Ok((url, Some(Ok(res))))) => {
                             match res {
                                 Ok((r, conn)) => {
                                     debug!(?r, "probe report");
-                                    let url = r.relay.clone();
+                                    self.record_qad_success(&url, false);
                                     reports.push(ProbeReport::QadIpv4(r));
                                     if self.qad_conns.v4.is_none() {
                                         self.qad_conns.v4.replace((url, conn));
@@ -583,7 +690,8 @@ impl Client {
                                     }
                                 }
                                 Err(err) => {
-                                    debug!("probe failed: {err:#}");
+                                    debug!(%url, "probe failed: {err:#}");
+                                    self.record_qad_failure(url, false, Instant::now());
                                 }
                             }
                         }
@@ -593,11 +701,12 @@ impl Client {
                             }
                             warn!("probe failed: {err:#}");
                         }
-                        Some(Ok(None)) => {
+                        Some(Ok((_url, None))) => {
                             debug!("probe canceled");
                         }
-                        Some(Ok(Some(Err(time::Elapsed { .. })))) => {
-                            debug!("probe timed out");
+                        Some(Ok((url, Some(Err(time::Elapsed { .. }))))) => {
+                            debug!(%url, "probe timed out");
+                            self.record_qad_failure(url, false, Instant::now());
                         }
                         None => {
                             trace!("report canceled");
@@ -609,11 +718,11 @@ impl Client {
                     let _guard = span.enter();
                     ipv6_pending = false;
                     match val {
-                        Some(Ok(Some(Ok(res)))) => {
+                        Some(Ok((url, Some(Ok(res))))) => {
                             match res {
                                 Ok((r, conn)) => {
                                     debug!(?r, "probe report");
-                                    let url = r.relay.clone();
+                                    self.record_qad_success(&url, true);
                                     reports.push(ProbeReport::QadIpv6(r));
                                     if self.qad_conns.v6.is_none() {
                                         self.qad_conns.v6.replace((url, conn));
@@ -622,7 +731,8 @@ impl Client {
                                     }
                                 }
                                 Err(err) => {
-                                    debug!("probe failed: {err:#}");
+                                    debug!(%url, "probe failed: {err:#}");
+                                    self.record_qad_failure(url, true, Instant::now());
                                 }
                             }
                         }
@@ -632,11 +742,12 @@ impl Client {
                             }
                             warn!("probe failed: {err:#}");
                         }
-                        Some(Ok(None)) => {
+                        Some(Ok((_url, None))) => {
                             debug!("probe canceled");
                         }
-                        Some(Ok(Some(Err(time::Elapsed { .. })))) => {
-                            debug!("probe timed out");
+                        Some(Ok((url, Some(Err(time::Elapsed { .. }))))) => {
+                            debug!(%url, "probe timed out");
+                            self.record_qad_failure(url, true, Instant::now());
                         }
                         None => {
                             trace!("report canceled");
@@ -857,7 +968,9 @@ async fn run_probe_v4(
         latency: conn.rtt(PathId::ZERO).unwrap_or_default(),
     };
 
-    let observer = Watchable::new(None);
+    // ember: seed the observer with the initial report so stable NAT mappings keep returning
+    // `Some` from `QadConns::current_v4()` instead of re-probing every timer tick.
+    let observer = Watchable::new(Some(report.clone()));
     let endpoint = relay.url.clone();
     let handle = task::spawn(shutdown_token.run_until_cancelled_owned({
         let conn = conn.clone();
@@ -926,7 +1039,9 @@ async fn run_probe_v6(
         latency: conn.rtt(PathId::ZERO).unwrap_or_default(),
     };
 
-    let observer = Watchable::new(None);
+    // ember: seed the observer with the initial report so stable NAT mappings keep returning
+    // `Some` from `QadConns::current_v6()` instead of re-probing every timer tick.
+    let observer = Watchable::new(Some(report.clone()));
     let endpoint = relay.url.clone();
     let handle = task::spawn(shutdown_token.run_until_cancelled_owned({
         let observer = observer.clone();
@@ -1249,6 +1364,386 @@ mod tests {
             assert_eq!(got, want, "preferred_relay");
         }
 
+        Ok(())
+    }
+
+    fn make_qad_client(
+        relay_map: RelayMap,
+        ep: noq::Endpoint,
+    ) -> (Client, Arc<Metrics>) {
+        let client_config = iroh_relay::tls::make_dangerous_client_config();
+        let quic_addr_disc = QuicConfig {
+            ep,
+            client_config,
+            ipv4: true,
+            ipv6: false,
+        };
+        let tls_config = CaTlsConfig::insecure_skip_verify()
+            .client_config(default_provider())
+            .expect("infallible");
+        let opts = Options::new(tls_config)
+            .quic_config(Some(quic_addr_disc))
+            .net_report_config(NetReportConfig::minimal());
+        let metrics = Arc::new(Metrics::default());
+        let client = Client::new(DnsResolver::new(), relay_map, opts, metrics.clone());
+        (client, metrics)
+    }
+
+    async fn spawn_udp_blackhole() -> Result<(SocketAddr, Arc<std::sync::atomic::AtomicUsize>, AbortOnDropHandle<()>)> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sock = tokio::net::UdpSocket::bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0))
+            .await
+            .anyerr()?;
+        let addr = sock.local_addr().anyerr()?;
+        let packets = Arc::new(AtomicUsize::new(0));
+        let packets_task = packets.clone();
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while sock.recv_from(&mut buf).await.is_ok() {
+                packets_task.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+        Ok((addr, packets, task))
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[traced_test]
+    async fn test_qad_reuses_live_conn_across_periodic_and_full_interval() -> Result<()> {
+        let (server, relay) = test_utils::relay().await;
+        let ep = noq::Endpoint::client(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).anyerr()?;
+        let (mut client, metrics) = make_qad_client(RelayMap::from(relay), ep.clone());
+        let if_state = IfStateDetails {
+            have_v4: true,
+            have_v6: false,
+        };
+
+        // Initial report establishes the QAD connection.
+        let r0 = client
+            .get_report(if_state.clone(), false, CancellationToken::new())
+            .await;
+        assert!(r0.global_v4.is_some(), "expected global_v4 on initial report");
+        assert_eq!(server.metrics().server.qad_incoming.get(), 1);
+        assert_eq!(metrics.reports_full.get(), 1);
+
+        // Helper: advance paused time in 3s steps (< the 5s gap between the client's 25s
+        // keep-alive and the server's 30s default idle timeout) so loopback keep-alive
+        // datagrams are always delivered before the server idle timer can fire.
+        async fn advance_with_keepalive(total_secs: u64) {
+            let mut remaining = total_secs;
+            while remaining > 0 {
+                let step = remaining.min(3);
+                tokio::time::sleep(Duration::from_secs(step)).await;
+                std::thread::sleep(Duration::from_millis(1));
+                tokio::task::yield_now().await;
+                remaining -= step;
+            }
+        }
+
+        // Periodic reports every 23s reuse the live connection (zero new handshakes).
+        for _ in 0..3 {
+            advance_with_keepalive(23).await;
+            let r = client
+                .get_report(if_state.clone(), false, CancellationToken::new())
+                .await;
+            assert!(r.global_v4.is_some());
+            assert_eq!(
+                server.metrics().server.qad_incoming.get(),
+                1,
+                "periodic report must reuse live QAD conn"
+            );
+        }
+
+        // Advance past FULL_REPORT_INTERVAL (5 min) in keep-alive-friendly steps so the
+        // existing connection stays healthy while `do_full` triggers on the next report.
+        advance_with_keepalive(FULL_REPORT_INTERVAL.as_secs() + 10).await;
+        let r_full = client
+            .get_report(if_state, false, CancellationToken::new())
+            .await;
+        assert!(r_full.global_v4.is_some());
+        assert!(
+            metrics.reports_full.get() >= 2,
+            "expected periodic FULL_REPORT_INTERVAL to trigger a full report"
+        );
+        assert_eq!(
+            server.metrics().server.qad_incoming.get(),
+            1,
+            "non-major full report must preserve healthy QAD conn"
+        );
+
+        drop(client);
+        ep.wait_idle().await;
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[traced_test]
+    async fn test_qad_is_major_clears_conn_and_resets_backoff() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let (server, relay) = test_utils::relay().await;
+        let (blackhole_addr, blackhole_pkts, _blackhole_task) = spawn_udp_blackhole().await?;
+        let blackhole_url: RelayUrl = "https://127.0.0.1:1".parse().unwrap();
+        let blackhole_cfg = RelayConfig::new(
+            blackhole_url.clone(),
+            Some(iroh_relay::RelayQuicConfig::new(blackhole_addr.port())),
+        );
+
+        let ep = noq::Endpoint::client(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).anyerr()?;
+        let relay_map = RelayMap::from_iter([blackhole_cfg, relay]);
+        let (mut client, _) = make_qad_client(relay_map, ep.clone());
+        let if_state = IfStateDetails {
+            have_v4: true,
+            have_v6: false,
+        };
+
+        // Initial report: real server connects, blackhole times out and enters backoff.
+        let r0 = client
+            .get_report(if_state.clone(), false, CancellationToken::new())
+            .await;
+        assert!(r0.global_v4.is_some());
+        assert_eq!(server.metrics().server.qad_incoming.get(), 1);
+        assert!(
+            client.qad_backoff.contains_key(&(blackhole_url.clone(), false)),
+            "blackhole should enter backoff after timeout"
+        );
+        let pkts_after_first = blackhole_pkts.load(Ordering::Relaxed);
+        assert!(pkts_after_first > 0);
+
+        // `is_major = true` tears down the existing QAD conn, clears backoff, and probes both again.
+        let r1 = client
+            .get_report(if_state, true, CancellationToken::new())
+            .await;
+        assert!(r1.global_v4.is_some());
+        assert_eq!(
+            server.metrics().server.qad_incoming.get(),
+            2,
+            "is_major=true must clear and re-establish QAD conn"
+        );
+        assert!(
+            blackhole_pkts.load(Ordering::Relaxed) > pkts_after_first,
+            "is_major=true must clear backoff and re-probe the blackhole relay"
+        );
+
+        drop(client);
+        ep.wait_idle().await;
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[traced_test]
+    async fn test_qad_backoff_unresponsive_and_promotes_sixth_relay() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        // Part 1: single unresponsive UDP blackhole verifies 30s -> 60s -> ... -> 30min backoff
+        // and 0 packets sent during the 23s periodic timer window.
+        let (bh_addr, bh_pkts, _bh_task) = spawn_udp_blackhole().await?;
+        let bh_url: RelayUrl = "https://127.0.0.1:1".parse().unwrap();
+        let bh_cfg = RelayConfig::new(
+            bh_url.clone(),
+            Some(iroh_relay::RelayQuicConfig::new(bh_addr.port())),
+        );
+        let ep1 = noq::Endpoint::client(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).anyerr()?;
+        let (mut client1, _) = make_qad_client(RelayMap::from(bh_cfg), ep1.clone());
+        let if_state = IfStateDetails {
+            have_v4: true,
+            have_v6: false,
+        };
+
+        let r0 = client1
+            .get_report(if_state.clone(), false, CancellationToken::new())
+            .await;
+        assert!(r0.global_v4.is_none());
+        // Drain any in-flight packet from the timed-out attempt's teardown.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        std::thread::sleep(Duration::from_millis(2));
+        tokio::task::yield_now().await;
+        let pkts_after_round0 = bh_pkts.load(Ordering::Relaxed);
+        assert!(pkts_after_round0 > 0, "expected initial probe packets");
+        assert_eq!(
+            client1.qad_backoff.get(&(bh_url.clone(), false)).unwrap().delay,
+            Duration::from_secs(30)
+        );
+
+        // 23s later (still inside 30s backoff): 0 probe packets must be sent.
+        tokio::time::sleep(Duration::from_secs(22)).await;
+        let pkts_before_backoff_report = bh_pkts.load(Ordering::Relaxed);
+        assert_eq!(pkts_before_backoff_report, pkts_after_round0);
+        let _ = client1
+            .get_report(if_state.clone(), false, CancellationToken::new())
+            .await;
+        std::thread::sleep(Duration::from_millis(2));
+        tokio::task::yield_now().await;
+        assert_eq!(
+            bh_pkts.load(Ordering::Relaxed),
+            pkts_before_backoff_report,
+            "must send 0 QAD probes while relay is in backoff"
+        );
+
+        // Advance past 30s -> retries and doubles backoff to 60s, then 120s .. capped at 30 min.
+        let expected_delays = [60, 120, 240, 480, 960, 1800, 1800];
+        let mut prev_delay = 30u64;
+        let mut prev_pkts = pkts_after_round0;
+        for want_delay in expected_delays {
+            // Advance past the remaining backoff window (first step already slept 23s).
+            let step = if prev_delay == 30 { 8 } else { prev_delay + 1 };
+            tokio::time::sleep(Duration::from_secs(step)).await;
+            let _ = client1
+                .get_report(if_state.clone(), false, CancellationToken::new())
+                .await;
+            let now_pkts = bh_pkts.load(Ordering::Relaxed);
+            assert!(
+                now_pkts > prev_pkts,
+                "expected retry after {prev_delay}s backoff expired"
+            );
+            assert_eq!(
+                client1.qad_backoff.get(&(bh_url.clone(), false)).unwrap().delay,
+                Duration::from_secs(want_delay)
+            );
+            prev_delay = want_delay;
+            prev_pkts = now_pkts;
+        }
+        drop(client1);
+        ep1.wait_idle().await;
+
+        // Part 2: 5 blackholes sorted ahead of a 6th healthy QAD relay. Once the first 5 enter
+        // backoff, the 6th relay is promoted into the MAX_RELAYS=5 window and succeeds.
+        let mut configs = Vec::new();
+        let mut _bh_tasks = Vec::new();
+        for i in 1..=5u16 {
+            let (addr, _pkts, task) = spawn_udp_blackhole().await?;
+            let url: RelayUrl = format!("https://127.0.0.1:{i}").parse().unwrap();
+            configs.push(RelayConfig::new(
+                url,
+                Some(iroh_relay::RelayQuicConfig::new(addr.port())),
+            ));
+            _bh_tasks.push(task);
+        }
+        let (server, _relay_cfg) = test_utils::relay().await;
+        let sixth_url: RelayUrl = "https://127.0.0.1:65535".parse().unwrap();
+        configs.push(RelayConfig::new(
+            sixth_url.clone(),
+            Some(iroh_relay::RelayQuicConfig::new(
+                server.quic_addr().unwrap().port(),
+            )),
+        ));
+
+        let ep2 = noq::Endpoint::client(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).anyerr()?;
+        let (mut client2, _) = make_qad_client(RelayMap::from_iter(configs), ep2.clone());
+
+        // Round 1 probes only the first 5 (blackholes); all 5 time out and enter 30s backoff.
+        let r1 = client2
+            .get_report(if_state.clone(), false, CancellationToken::new())
+            .await;
+        assert!(r1.global_v4.is_none());
+        assert_eq!(server.metrics().server.qad_incoming.get(), 0);
+
+        // Round 2 (23s later): first 5 are skipped, 6th healthy relay is selected and succeeds!
+        tokio::time::sleep(Duration::from_secs(23)).await;
+        let r2 = client2
+            .get_report(if_state, false, CancellationToken::new())
+            .await;
+        assert!(
+            r2.global_v4.is_some(),
+            "6th healthy relay should be promoted once first 5 are backed off"
+        );
+        assert_eq!(server.metrics().server.qad_incoming.get(), 1);
+
+        drop(client2);
+        ep2.wait_idle().await;
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[traced_test]
+    async fn test_qad_skips_relays_without_quic_config() -> Result<()> {
+        let mut configs = Vec::new();
+        for i in 1..=5u16 {
+            let url: RelayUrl = format!("https://127.0.0.1:{i}").parse().unwrap();
+            configs.push(RelayConfig::new(url, None));
+        }
+        let (server, _relay_cfg) = test_utils::relay().await;
+        let sixth_url: RelayUrl = "https://127.0.0.1:65535".parse().unwrap();
+        configs.push(RelayConfig::new(
+            sixth_url,
+            Some(iroh_relay::RelayQuicConfig::new(
+                server.quic_addr().unwrap().port(),
+            )),
+        ));
+
+        let ep = noq::Endpoint::client(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).anyerr()?;
+        let (mut client, _) = make_qad_client(RelayMap::from_iter(configs), ep.clone());
+        let if_state = IfStateDetails {
+            have_v4: true,
+            have_v6: false,
+        };
+
+        // The 5 `quic: None` relays are skipped before `.take(MAX_RELAYS)` with no backoff,
+        // so the 6th relay succeeds on the very first report.
+        let r = client
+            .get_report(if_state, false, CancellationToken::new())
+            .await;
+        assert!(r.global_v4.is_some());
+        assert_eq!(server.metrics().server.qad_incoming.get(), 1);
+        assert!(
+            client.qad_backoff.is_empty(),
+            "relays with quic: None must not record failure backoff"
+        );
+
+        drop(client);
+        ep.wait_idle().await;
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[traced_test]
+    async fn test_qad_cancelled_by_enough_relays_does_not_backoff() -> Result<()> {
+        let mut servers = Vec::new();
+        let mut configs = Vec::new();
+        for i in 1..=3u16 {
+            let (server, _cfg) = test_utils::relay().await;
+            let url: RelayUrl = format!("https://127.0.0.1:{i}").parse().unwrap();
+            configs.push(RelayConfig::new(
+                url,
+                Some(iroh_relay::RelayQuicConfig::new(
+                    server.quic_addr().unwrap().port(),
+                )),
+            ));
+            servers.push(server);
+        }
+        let (bh_addr, _bh_pkts, _bh_task) = spawn_udp_blackhole().await?;
+        let bh_url: RelayUrl = "https://127.0.0.1:65535".parse().unwrap();
+        configs.push(RelayConfig::new(
+            bh_url.clone(),
+            Some(iroh_relay::RelayQuicConfig::new(bh_addr.port())),
+        ));
+
+        let ep = noq::Endpoint::client(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).anyerr()?;
+        let (mut client, _) = make_qad_client(RelayMap::from_iter(configs), ep.clone());
+        let if_state = IfStateDetails {
+            have_v4: true,
+            have_v6: false,
+        };
+
+        // 3 fast QAD servers reach `enough_relays = 3` and cancel the 4th (blackhole) early.
+        let r = client
+            .get_report(if_state, false, CancellationToken::new())
+            .await;
+        assert!(r.global_v4.is_some());
+        assert!(
+            !client.qad_backoff.contains_key(&(bh_url, false)),
+            "probe cancelled early by enough_relays must not trigger failure backoff"
+        );
+
+        drop(client);
+        ep.wait_idle().await;
+        for server in servers {
+            server.shutdown().await?;
+        }
         Ok(())
     }
 }

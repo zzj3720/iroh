@@ -194,6 +194,11 @@ pub(crate) struct Options {
     /// TLS configuration for HTTPS and non-iroh-QUIC connections.
     pub(crate) tls_config: rustls::ClientConfig,
 
+    /// ember: TLS configuration for QAD probes, preferring classical key exchange so the
+    /// initial QUIC ClientHello stays in a single UDP datagram.
+    #[cfg(not(wasm_browser))]
+    pub(crate) qad_tls_config: rustls::ClientConfig,
+
     /// ServerConfig for the internal QUIC endpoint
     pub(crate) server_config: noq_proto::ServerConfig,
 
@@ -927,6 +932,8 @@ impl EndpointInner {
             backup_path_timing,
             server_config,
             tls_config,
+            #[cfg(not(wasm_browser))]
+            qad_tls_config,
             metrics,
             hooks,
             path_selector,
@@ -1124,7 +1131,7 @@ impl EndpointInner {
             // because all outgoing packets to IP destinations would be dropped.
             let qad_config = has_ip_transports.then(|| QuicConfig {
                 ep: endpoint.clone(),
-                client_config: tls_config.clone(),
+                client_config: qad_tls_config,
                 ipv4: true,
                 ipv6: has_ipv6_transport,
             });
@@ -2671,6 +2678,11 @@ mod tests {
             tls_config: CaTlsConfig::default()
                 .client_config(crypto_provider.clone())
                 .unwrap(),
+            qad_tls_config: iroh_relay::quic::qad_client_config(
+                &CaTlsConfig::default(),
+                crypto_provider.clone(),
+            )
+            .unwrap(),
             #[cfg(any(test, feature = "test-utils"))]
             address_lookup_user_data: None,
             metrics: Default::default(),
@@ -3109,6 +3121,11 @@ mod tests {
             tls_config: CaTlsConfig::default()
                 .client_config(crypto_provider.clone())
                 .unwrap(),
+            qad_tls_config: iroh_relay::quic::qad_client_config(
+                &CaTlsConfig::default(),
+                crypto_provider.clone(),
+            )
+            .unwrap(),
             metrics: Default::default(),
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),

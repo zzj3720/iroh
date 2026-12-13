@@ -45,7 +45,12 @@ fn socket_for(addr: SocketAddr, dscp: u8) -> io::Result<tokio::net::TcpSocket> {
 
 /// ember: `dscp` on a socket that sends to `addr`: IPv4's TOS byte or IPv6's traffic class, its ECN bits 0 (a relay's
 /// TCP and UDP set none). A mark that cannot be set is an error, never an unmarked socket.
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
 pub(super) fn mark<S: std::os::fd::AsFd>(socket: &S, addr: SocketAddr, dscp: u8) -> io::Result<()> {
     let socket = socket2::SockRef::from(socket);
     let tos = u32::from(dscp & 0x3f) << 2;
@@ -57,7 +62,12 @@ pub(super) fn mark<S: std::os::fd::AsFd>(socket: &S, addr: SocketAddr, dscp: u8)
 }
 
 /// ember: elsewhere no relay socket is marked (`super::set_dscp`).
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
 pub(super) fn mark<S>(_socket: &S, _addr: SocketAddr, _dscp: u8) -> io::Result<()> {
     Ok(())
 }
@@ -400,7 +410,12 @@ mod macos {
 
 #[cfg(all(
     test,
-    any(target_os = "linux", target_os = "android", target_os = "macos")
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
 ))]
 mod mark_tests {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};

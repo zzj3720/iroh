@@ -52,8 +52,28 @@ mod remote_info;
 /// attempted more frequently than at this interval.
 const HOLEPUNCH_ATTEMPTS_INTERVAL: Duration = Duration::from_secs(5);
 
-/// The latency at or under which we don't try to upgrade to a better path.
-const GOOD_ENOUGH_LATENCY: Duration = Duration::from_millis(10);
+/// ember: maximum exponential backoff between repeated holepunching rounds when neither local nor
+/// remote NAT address candidates changed and no direct IP path was established.
+const HOLEPUNCH_MAX_BACKOFF: Duration = Duration::from_secs(900);
+
+/// ember: delay before the next unchanged-candidate holepunching round.
+/// The first retry stays fast (`HOLEPUNCH_ATTEMPTS_INTERVAL`, 5 s) to survive asymmetric NAT races;
+/// subsequent unchanged-candidate retries back off from `UPGRADE_INTERVAL` (60 s) up to 15 min
+/// (`shorten_holepunch_backoff` caps retries back to at most `UPGRADE_INTERVAL` after direct-path
+/// loss, a major network change, or closing the last connection) so relay-only / proxied /
+/// strict-NAT links do not burn ~47 KB/min on futile QNT probes forever.
+fn holepunch_backoff(unchanged_attempts: u32) -> Duration {
+    if unchanged_attempts == 0 {
+        return HOLEPUNCH_ATTEMPTS_INTERVAL;
+    }
+    let shift = (unchanged_attempts - 1).min(4);
+    let secs = UPGRADE_INTERVAL.as_secs().saturating_mul(1u64 << shift);
+    Duration::from_secs(secs).min(HOLEPUNCH_MAX_BACKOFF)
+}
+
+// Previously `GOOD_ENOUGH_LATENCY` (10 ms) caused `check_connections()` to re-run QNT
+// holepunching every 60 s on every cross-city/cross-border direct IP connection; any established
+// direct IP path is now considered direct without periodic QNT re-probing.
 
 // TODO: use this
 // /// How long since the last activity we try to keep an established endpoint peering alive.
@@ -883,6 +903,7 @@ impl RemoteStateActor {
             if self.state.several_relays {
                 self.reopen_relay_paths();
             }
+            self.state.shorten_holepunch_backoff();
             self.trigger_holepunching();
         }
     }
@@ -921,6 +942,9 @@ impl RemoteStateActor {
         if self.connections.is_empty() {
             trace!("last connection closed - clearing selected_path");
             self.state.selected_path = None;
+            // ember: do not carry a long futile-round backoff (up to 900 s) into a reconnect that
+            // reuses this idle actor.
+            self.state.shorten_holepunch_backoff();
         }
     }
 
@@ -989,17 +1013,42 @@ impl RemoteStateActor {
                     || !local_candidates.is_subset(&last_hp.local_candidates)
             })
             .unwrap_or(true);
-        if !new_candidates && let Some(ref last_hp) = self.state.last_holepunch {
-            let next_hp = last_hp.when + HOLEPUNCH_ATTEMPTS_INTERVAL;
-            let now = Instant::now();
-            if next_hp > now {
-                trace!(scheduled_in = ?(next_hp - now), "not holepunching: no new addresses");
-                self.state.scheduled_holepunch = Some(next_hp);
+        if !new_candidates {
+            if self.has_direct_ip_path() {
+                trace!("not holepunching: direct IP path already established and no new addresses");
                 return;
+            }
+            if let Some(ref last_hp) = self.state.last_holepunch {
+                let next_hp = last_hp.when + holepunch_backoff(last_hp.unchanged_attempts);
+                let now = Instant::now();
+                if next_hp > now {
+                    trace!(scheduled_in = ?(next_hp - now), "not holepunching: no new addresses");
+                    self.state.scheduled_holepunch = Some(next_hp);
+                    return;
+                }
             }
         }
 
-        self.state.do_holepunching(conn);
+        self.state.do_holepunching(conn, !new_candidates);
+    }
+
+    /// ember: whether every live connection already has an established direct IP path.
+    fn has_direct_ip_path(&self) -> bool {
+        let mut saw_live = false;
+        for conn_state in self.connections.values() {
+            let Some(conn) = conn_state.handle.upgrade() else {
+                continue;
+            };
+            saw_live = true;
+            let has_ip = conn_state
+                .paths
+                .iter()
+                .any(|(path_id, addr)| addr.is_ip() && conn.path(*path_id).is_some());
+            if !has_ip {
+                return false;
+            }
+        }
+        saw_live
     }
 
     #[instrument(skip(self))]
@@ -1134,6 +1183,7 @@ impl RemoteStateActor {
                 // ember: the connection's last direct path was given up: holepunch again so it does not wait out
                 // `UPGRADE_INTERVAL` (60 s) on a relay.
                 if network_path.is_ip() && no_ip_left {
+                    self.state.shorten_holepunch_backoff();
                     self.trigger_holepunching();
                 }
             }
@@ -1521,37 +1571,14 @@ impl RemoteStateActor {
 
     /// Handles regularly checking if any paths need hole punching currently
     ///
-    /// Currently we need to have 1 IP path, with a good enough latency.
+    /// ember: once a connection already has a direct IP path, do not periodically re-run QNT
+    /// holepunching just because physical RTT exceeds `GOOD_ENOUGH_LATENCY` (10 ms) — cross-city
+    /// and cross-border direct links cannot beat the speed of light and re-probing them every
+    /// minute wastes ~47 KB/min per idle connection. Relay-only connections still trigger
+    /// holepunching (subject to unchanged-candidate exponential backoff in `trigger_holepunching`).
     fn check_connections(&mut self) {
-        let mut is_goodenough = true;
-        for conn_state in self.connections.values() {
-            let mut is_conn_goodenough = false;
-            if let Some(conn) = conn_state.handle.upgrade() {
-                let min_ip_rtt = conn_state
-                    .paths
-                    .iter()
-                    .filter_map(|(path_id, addr)| {
-                        if addr.is_ip() {
-                            conn.path_stats(*path_id).and_then(|stats| stats.same_path_rtt)
-                        } else {
-                            None
-                        }
-                    })
-                    .min();
-
-                if let Some(min_ip_rtt) = min_ip_rtt {
-                    let is_latency_goodenough = min_ip_rtt <= GOOD_ENOUGH_LATENCY;
-                    is_conn_goodenough = is_latency_goodenough;
-                } else {
-                    // No IP transport found
-                    is_conn_goodenough = false;
-                }
-            }
-            is_goodenough &= is_conn_goodenough;
-        }
-
-        if !is_goodenough {
-            debug!("connections are not good enough, triggering holepunching");
+        if !self.connections.is_empty() && !self.has_direct_ip_path() {
+            debug!("connections have no direct IP path, triggering holepunching");
             self.trigger_holepunching();
         }
     }
@@ -1734,11 +1761,29 @@ impl State {
         }
     }
 
+    /// ember: a direct path was up until now, the network changed, or the last connection closed:
+    /// the futile rounds before say nothing any more. The next unchanged round waits at most
+    /// `UPGRADE_INTERVAL` from the last one, never the whole backoff, while keeping `when` so the
+    /// rate limit is not bypassed.
+    fn shorten_holepunch_backoff(&mut self) {
+        if let Some(ref mut last_hp) = self.last_holepunch {
+            last_hp.unchanged_attempts = last_hp.unchanged_attempts.min(1);
+        }
+    }
+
     /// Unconditionally perform holepunching.
     #[instrument(skip_all)]
-    fn do_holepunching(&mut self, conn: noq::Connection) {
+    fn do_holepunching(&mut self, conn: noq::Connection, unchanged: bool) {
         self.metrics.holepunch_attempts.inc();
         let local_candidates = self.local_candidates();
+        let next_unchanged = if unchanged {
+            self.last_holepunch
+                .as_ref()
+                .map(|h| h.unchanged_attempts.saturating_add(1))
+                .unwrap_or(1)
+        } else {
+            0
+        };
         match conn.initiate_nat_traversal_round() {
             Ok(remote_candidates) => {
                 let remote_candidates = remote_candidates
@@ -1756,6 +1801,7 @@ impl State {
                     when: Instant::now(),
                     local_candidates,
                     remote_candidates,
+                    unchanged_attempts: next_unchanged,
                 });
             }
             Err(err) => {
@@ -2363,6 +2409,8 @@ struct HolepunchAttempt {
     ///
     /// Like [`Self::local_candidates`] we may not have used them.
     remote_candidates: BTreeSet<SocketAddr>,
+    /// ember: consecutive holepunch attempts with unchanged local & remote candidates.
+    unchanged_attempts: u32,
 }
 
 /// Newtype to track Connections.
@@ -3368,5 +3416,320 @@ mod selector_close_tests {
         }
         assert_eq!(selection.ping.len(), 2);
         assert!(selection.selected().is_none());
+    }
+
+    #[test]
+    fn holepunch_backoff_grows_exponentially_to_15m() {
+        assert_eq!(holepunch_backoff(0), Duration::from_secs(5));
+        assert_eq!(holepunch_backoff(1), Duration::from_secs(60));
+        assert_eq!(holepunch_backoff(2), Duration::from_secs(120));
+        assert_eq!(holepunch_backoff(3), Duration::from_secs(240));
+        assert_eq!(holepunch_backoff(4), Duration::from_secs(480));
+        assert_eq!(holepunch_backoff(5), Duration::from_secs(900));
+        assert_eq!(holepunch_backoff(20), Duration::from_secs(900));
+    }
+
+    #[test]
+    fn shorten_holepunch_backoff_caps_attempts_and_preserves_when() {
+        let local = n0_watcher::Watchable::new(BTreeSet::new());
+        let mut actor = RemoteStateActor::new(
+            iroh_base::SecretKey::from_bytes(&[41; 32]).public(),
+            local.watch(),
+            Default::default(),
+            Default::default(),
+            Arc::default(),
+            AddressLookupServices::default(),
+            Arc::new(CapturePaths::default()),
+            false,
+            RelayPolicies::default(),
+            None,
+        );
+
+        actor.state.shorten_holepunch_backoff();
+        assert!(actor.state.last_holepunch.is_none());
+
+        for (initial, expected) in [(0, 0), (1, 1), (5, 1), (20, 1)] {
+            let when = Instant::now();
+            actor.state.last_holepunch = Some(HolepunchAttempt {
+                when,
+                local_candidates: BTreeSet::new(),
+                remote_candidates: BTreeSet::new(),
+                unchanged_attempts: initial,
+            });
+            actor.state.shorten_holepunch_backoff();
+            let last_hp = actor.state.last_holepunch.as_ref().unwrap();
+            assert_eq!(last_hp.unchanged_attempts, expected);
+            assert_eq!(last_hp.when, when);
+            assert!(holepunch_backoff(last_hp.unchanged_attempts) <= UPGRADE_INTERVAL);
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct CaptureIpAndRelay {
+        paths: std::sync::Mutex<Vec<(noq::Connection, PathId, transports::FourTuple)>>,
+        changed: tokio::sync::Notify,
+    }
+
+    impl PathSelector for CaptureIpAndRelay {
+        fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
+            let mut captured = self.paths.lock().unwrap();
+            captured.clear();
+            let mut selection = PathSelection::none();
+            for path in ctx.paths() {
+                if path
+                    .stats()
+                    .is_some_and(|stats| stats.same_path_rtt.is_some())
+                {
+                    if path.network_path().is_relay() && selection.selected().is_none() {
+                        selection.set(&path);
+                    }
+                    if let StatsSource::Live { conn, path_id } = &path.source {
+                        captured.push((conn.clone(), *path_id, path.network_path().clone()));
+                    }
+                }
+            }
+            self.changed.notify_waiters();
+            selection
+        }
+    }
+
+    #[tokio::test]
+    async fn holepunch_backoff_shortens_on_ip_loss_major_change_and_last_close() {
+        use crate::{
+            Endpoint, RelayMap, RelayMode, endpoint::presets, test_utils::run_relay_server_with,
+            tls::CaTlsConfig,
+        };
+
+        let (_, relay_url, _relay_guard) = run_relay_server_with(false).await.unwrap();
+        let relay_map = RelayMap::from(relay_url.clone());
+        let capture = Arc::new(CaptureIpAndRelay::default());
+        let a_key = iroh_base::SecretKey::from_bytes(&[42; 32]);
+        let b_key = iroh_base::SecretKey::from_bytes(&[43; 32]);
+        let a = Endpoint::builder(presets::Minimal)
+            .secret_key(a_key.clone())
+            .alpns(vec![b"hp-backoff".to_vec()])
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .relay_mode(RelayMode::Custom(relay_map.clone()))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .path_selector(capture.clone())
+            .bind()
+            .await
+            .unwrap();
+        let b = Endpoint::builder(presets::Minimal)
+            .secret_key(b_key.clone())
+            .alpns(vec![b"hp-backoff".to_vec()])
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .relay_mode(RelayMode::Custom(relay_map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .path_selector(Arc::new(CaptureIpAndRelay::default()))
+            .bind()
+            .await
+            .unwrap();
+        a.online().await;
+        b.online().await;
+
+        let addr = iroh_base::EndpointAddr::from_parts(
+            b.id(),
+            b.addr()
+                .addrs
+                .into_iter()
+                .chain([iroh_base::TransportAddr::Relay(relay_url)]),
+        );
+        let mut clients = Vec::new();
+        let mut servers = Vec::new();
+        for _ in 0..2 {
+            let (client, server) = tokio::join!(a.connect(addr.clone(), b"hp-backoff"), async {
+                b.accept().await.unwrap().await.unwrap()
+            });
+            clients.push(client.unwrap());
+            servers.push(server);
+        }
+
+        let target_stable_id = clients[0].stable_id();
+        let other_stable_id = clients[1].stable_id();
+        let paths = time::timeout(Duration::from_secs(10), async {
+            loop {
+                capture.changed.notified().await;
+                let paths = capture.paths.lock().unwrap().clone();
+                let mut ready = FxHashMap::<usize, (bool, bool)>::default();
+                for (conn, _, p_addr) in &paths {
+                    let entry = ready.entry(conn.stable_id()).or_default();
+                    entry.0 |= p_addr.is_ip();
+                    entry.1 |= p_addr.is_relay();
+                }
+                if ready.get(&target_stable_id).is_some_and(|p| p.0 && p.1)
+                    && ready.contains_key(&other_stable_id)
+                {
+                    break paths;
+                }
+            }
+        })
+        .await
+        .expect("target connection has validated IP and relay paths");
+
+        let (conn1, ip_id, ip_addr) = paths
+            .iter()
+            .find(|(c, _, p)| c.stable_id() == target_stable_id && p.is_ip())
+            .unwrap()
+            .clone();
+        let (_, relay_id, relay_addr) = paths
+            .iter()
+            .find(|(c, _, p)| c.stable_id() == target_stable_id && p.is_relay())
+            .unwrap()
+            .clone();
+        let conn2 = paths
+            .iter()
+            .find_map(|(c, _, _)| (c.stable_id() == other_stable_id).then(|| c.clone()))
+            .unwrap();
+
+        let local = n0_watcher::Watchable::new(BTreeSet::new());
+        let mut actor = RemoteStateActor::new(
+            b.id(),
+            local.watch(),
+            Default::default(),
+            Default::default(),
+            Arc::default(),
+            AddressLookupServices::default(),
+            Arc::new(CaptureIpAndRelay::default()),
+            false,
+            RelayPolicies::default(),
+            None,
+        );
+        let (tx1, _) = oneshot::channel();
+        actor.handle_msg_add_connection(conn1.clone(), tx1);
+        let (tx2, _) = oneshot::channel();
+        actor.handle_msg_add_connection(conn2.clone(), tx2);
+        let conn_id_1 = ConnId(conn1.stable_id());
+        let conn_id_2 = ConnId(conn2.stable_id());
+        {
+            let conn_state = actor.connections.get_mut(&conn_id_1).unwrap();
+            conn_state.paths.clear();
+            conn_state.paths.insert(ip_id, ip_addr);
+            conn_state.paths.insert(relay_id, relay_addr.clone());
+        }
+        actor.state.selected_path = Some(relay_addr);
+
+        let remote_candidates = BTreeSet::from_iter(
+            conn1
+                .get_remote_nat_traversal_addresses()
+                .expect("QNT enabled on test connection"),
+        );
+        let local_candidates = actor.state.local_candidates();
+
+        // 1. Backoff reached 900 s; a fast direct IP establishment (<5 s) followed by losing that
+        // last direct IP path shortens backoff to UPGRADE_INTERVAL (60 s), not 900 s.
+        let when = Instant::now();
+        actor.state.last_holepunch = Some(HolepunchAttempt {
+            when,
+            local_candidates: local_candidates.clone(),
+            remote_candidates: remote_candidates.clone(),
+            unchanged_attempts: 10,
+        });
+        assert_eq!(holepunch_backoff(10), HOLEPUNCH_MAX_BACKOFF);
+        actor.state.scheduled_holepunch = None;
+        let mut path_events = conn1.path_events();
+        conn1.path(ip_id).unwrap().close().unwrap();
+        let saw_abandoned = time::timeout(Duration::from_secs(5), async {
+            while let Some(evt) = path_events.next().await {
+                let is_target_abandoned =
+                    matches!(&evt, Ok(NoqPathEvent::Abandoned { id, .. }) if *id == ip_id);
+                actor.handle_path_event(conn_id_1, evt);
+                if is_target_abandoned {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("direct IP path abandoned promptly");
+        assert!(saw_abandoned);
+        let last_hp = actor.state.last_holepunch.as_ref().unwrap();
+        assert!(last_hp.when.elapsed() < HOLEPUNCH_ATTEMPTS_INTERVAL);
+        assert_eq!(last_hp.unchanged_attempts, 1);
+        assert_eq!(
+            holepunch_backoff(last_hp.unchanged_attempts),
+            UPGRADE_INTERVAL
+        );
+        assert_eq!(
+            actor.state.scheduled_holepunch,
+            Some(when + UPGRADE_INTERVAL)
+        );
+
+        // 2. Minor network change preserves 900 s backoff; major network change shortens it to
+        // UPGRADE_INTERVAL (60 s).
+        let when = Instant::now();
+        actor.state.last_holepunch = Some(HolepunchAttempt {
+            when,
+            local_candidates: local_candidates.clone(),
+            remote_candidates: remote_candidates.clone(),
+            unchanged_attempts: 10,
+        });
+        actor.state.scheduled_holepunch = None;
+        actor.handle_msg_network_change(false);
+        assert_eq!(
+            actor
+                .state
+                .last_holepunch
+                .as_ref()
+                .unwrap()
+                .unchanged_attempts,
+            10
+        );
+        actor.handle_msg_network_change(true);
+        assert_eq!(
+            actor
+                .state
+                .last_holepunch
+                .as_ref()
+                .unwrap()
+                .unchanged_attempts,
+            1
+        );
+        assert_eq!(
+            actor.state.scheduled_holepunch,
+            Some(when + UPGRADE_INTERVAL)
+        );
+
+        // 3. Closing one connection while another remains keeps 900 s backoff; closing the last
+        // connection shortens backoff to UPGRADE_INTERVAL (60 s) and clears selected_path.
+        let when = Instant::now();
+        actor.state.last_holepunch = Some(HolepunchAttempt {
+            when,
+            local_candidates,
+            remote_candidates,
+            unchanged_attempts: 10,
+        });
+        conn1.close(0u32.into(), b"test-close-1");
+        let closed1 = conn1.on_closed().await;
+        conn2.close(0u32.into(), b"test-close-2");
+        let closed2 = conn2.on_closed().await;
+        actor.handle_connection_close(conn_id_1, closed1);
+        assert!(!actor.connections.is_empty());
+        assert_eq!(
+            actor
+                .state
+                .last_holepunch
+                .as_ref()
+                .unwrap()
+                .unchanged_attempts,
+            10
+        );
+        actor.handle_connection_close(conn_id_2, closed2);
+        assert!(actor.connections.is_empty());
+        assert!(actor.state.selected_path.is_none());
+        let last_hp = actor.state.last_holepunch.as_ref().unwrap();
+        assert_eq!(last_hp.unchanged_attempts, 1);
+        assert_eq!(last_hp.when, when);
+        assert_eq!(
+            holepunch_backoff(last_hp.unchanged_attempts),
+            UPGRADE_INTERVAL
+        );
+
+        drop(clients);
+        drop(servers);
+        a.close().await;
+        b.close().await;
     }
 }

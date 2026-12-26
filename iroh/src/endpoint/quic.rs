@@ -87,9 +87,16 @@ use crate::socket::{
     HEARTBEAT_INTERVAL, MAX_MULTIPATH_PATHS, MAX_QNT_ADDRESSES, PATH_MAX_IDLE_TIMEOUT,
 };
 
+const MAX_PATH_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_PATH_KEEP_ALIVE: Duration = Duration::from_secs(60);
+
 /// Builder for a [`QuicTransportConfig`].
 #[derive(Debug, Clone)]
-pub struct QuicTransportConfigBuilder(noq::TransportConfig);
+pub struct QuicTransportConfigBuilder {
+    inner: noq::TransportConfig,
+    default_path_keep_alive_interval: Duration,
+    default_path_max_idle_timeout: Duration,
+}
 
 /// Parameters governing the core QUIC state machine
 ///
@@ -159,12 +166,34 @@ impl QuicTransportConfigBuilder {
         cfg.max_concurrent_multipath_paths(MAX_MULTIPATH_PATHS);
         cfg.max_remote_nat_traversal_addresses(MAX_QNT_ADDRESSES);
         cfg.server_handshake_migration(true);
-        Self(cfg)
+        Self {
+            inner: cfg,
+            default_path_keep_alive_interval: HEARTBEAT_INTERVAL,
+            default_path_max_idle_timeout: PATH_MAX_IDLE_TIMEOUT,
+        }
     }
 
     /// Builds a [`QuicTransportConfig`] from the builder.
-    pub fn build(self) -> QuicTransportConfig {
-        QuicTransportConfig(Arc::new(self.0))
+    ///
+    /// ember: raises `default_path_max_idle_timeout` to at least twice
+    /// `default_path_keep_alive_interval` (matching [`crate::endpoint::Builder::backup_path_timing`])
+    /// so raising keep-alive alone never leaves paths expiring prematurely.
+    pub fn build(mut self) -> QuicTransportConfig {
+        let floor = self
+            .default_path_keep_alive_interval
+            .saturating_mul(2)
+            .min(MAX_PATH_IDLE_TIMEOUT);
+        if self.default_path_max_idle_timeout < floor {
+            warn!(
+                keep_alive_interval = ?self.default_path_keep_alive_interval,
+                max_idle_timeout = ?self.default_path_max_idle_timeout,
+                raised_to = ?floor,
+                "QuicTransportConfig::default_path_max_idle_timeout below twice default_path_keep_alive_interval, raising it"
+            );
+            self.default_path_max_idle_timeout = floor;
+            self.inner.default_path_max_idle_timeout(Some(floor));
+        }
+        QuicTransportConfig(Arc::new(self.inner))
     }
 
     /// Maximum number of incoming bidirectional streams that may be open concurrently.
@@ -174,13 +203,13 @@ impl QuicTransportConfigBuilder {
     /// Worst-case memory use is directly proportional to `max_concurrent_bidi_streams *
     /// stream_receive_window`, with an upper bound proportional to `receive_window`.
     pub fn max_concurrent_bidi_streams(mut self, value: VarInt) -> Self {
-        self.0.max_concurrent_bidi_streams(value);
+        self.inner.max_concurrent_bidi_streams(value);
         self
     }
 
     /// Variant of `max_concurrent_bidi_streams` affecting unidirectional streams.
     pub fn max_concurrent_uni_streams(mut self, value: VarInt) -> Self {
-        self.0.max_concurrent_uni_streams(value);
+        self.inner.max_concurrent_uni_streams(value);
         self
     }
 
@@ -209,7 +238,7 @@ impl QuicTransportConfigBuilder {
     /// # }
     /// ```
     pub fn max_idle_timeout(mut self, value: Option<IdleTimeout>) -> Self {
-        self.0.max_idle_timeout(value);
+        self.inner.max_idle_timeout(value);
         self
     }
 
@@ -222,7 +251,7 @@ impl QuicTransportConfigBuilder {
     /// chooses not to read from a large stream for a time while still requiring data on other
     /// streams.
     pub fn stream_receive_window(mut self, value: VarInt) -> Self {
-        self.0.stream_receive_window(value);
+        self.inner.stream_receive_window(value);
         self
     }
 
@@ -233,7 +262,7 @@ impl QuicTransportConfigBuilder {
     /// desired throughput. Larger values can be useful to allow maximum throughput within a
     /// stream while another is blocked.
     pub fn receive_window(mut self, value: VarInt) -> Self {
-        self.0.receive_window(value);
+        self.inner.receive_window(value);
         self
     }
 
@@ -244,7 +273,7 @@ impl QuicTransportConfigBuilder {
     /// should take care to set this low enough to guarantee memory exhaustion does not occur if
     /// every connection uses the entire window.
     pub fn send_window(mut self, value: u64) -> Self {
-        self.0.send_window(value);
+        self.inner.send_window(value);
         self
     }
 
@@ -259,27 +288,27 @@ impl QuicTransportConfigBuilder {
     /// Disabling fairness can reduce fragmentation and protocol overhead for workloads that use
     /// many small streams.
     pub fn send_fairness(mut self, value: bool) -> Self {
-        self.0.send_fairness(value);
+        self.inner.send_fairness(value);
         self
     }
 
     /// Maximum reordering in packet number space before FACK style loss detection considers a
     /// packet lost. Should not be less than 3, per RFC5681.
     pub fn packet_threshold(mut self, value: u32) -> Self {
-        self.0.packet_threshold(value);
+        self.inner.packet_threshold(value);
         self
     }
 
     /// Maximum reordering in time space before time based loss detection considers a packet lost,
     /// as a factor of RTT.
     pub fn time_threshold(mut self, value: f32) -> Self {
-        self.0.time_threshold(value);
+        self.inner.time_threshold(value);
         self
     }
 
     /// The RTT used before an RTT sample is taken.
     pub fn initial_rtt(mut self, value: Duration) -> Self {
-        self.0.initial_rtt(value);
+        self.inner.initial_rtt(value);
         self
     }
 
@@ -292,7 +321,7 @@ impl QuicTransportConfigBuilder {
     /// path actually supports, packet loss will eventually trigger black hole detection and bring
     /// it down to [`QuicTransportConfigBuilder::min_mtu`].
     pub fn initial_mtu(mut self, value: u16) -> Self {
-        self.0.initial_mtu(value);
+        self.inner.initial_mtu(value);
         self
     }
 
@@ -310,7 +339,7 @@ impl QuicTransportConfigBuilder {
     /// [`QuicTransportConfigBuilder::mtu_discovery_config`] to set a maximum UDP payload size that robustly
     /// adapts to the network.
     pub fn min_mtu(mut self, value: u16) -> Self {
-        self.0.min_mtu(value);
+        self.inner.min_mtu(value);
         self
     }
 
@@ -318,7 +347,7 @@ impl QuicTransportConfigBuilder {
     ///
     /// Enabled by default.
     pub fn mtu_discovery_config(mut self, value: Option<MtuDiscoveryConfig>) -> Self {
-        self.0.mtu_discovery_config(value);
+        self.inner.mtu_discovery_config(value);
         self
     }
 
@@ -332,7 +361,7 @@ impl QuicTransportConfigBuilder {
     /// conditions. This analysis requires either an uncongested connection or application datagrams
     /// too large to be coalesced.
     pub fn pad_to_mtu(mut self, value: bool) -> Self {
-        self.0.pad_to_mtu(value);
+        self.inner.pad_to_mtu(value);
         self
     }
 
@@ -345,13 +374,13 @@ impl QuicTransportConfigBuilder {
     /// if set to `None`, the local side still supports the acknowledgement frequency QUIC
     /// extension and may use it in other ways.
     pub fn ack_frequency_config(mut self, value: Option<AckFrequencyConfig>) -> Self {
-        self.0.ack_frequency_config(value);
+        self.inner.ack_frequency_config(value);
         self
     }
 
     /// Number of consecutive PTOs after which network is considered to be experiencing persistent congestion.
     pub fn persistent_congestion_threshold(mut self, value: u32) -> Self {
-        self.0.persistent_congestion_threshold(value);
+        self.inner.persistent_congestion_threshold(value);
         self
     }
 
@@ -363,13 +392,13 @@ impl QuicTransportConfigBuilder {
     /// The default is 5s, please be careful when modifying this as it may affect connection
     /// stability. Must be set lower than the idle_timeout of both peers to be effective.
     pub fn keep_alive_interval(mut self, value: Duration) -> Self {
-        self.0.keep_alive_interval(Some(value));
+        self.inner.keep_alive_interval(Some(value));
         self
     }
 
     /// Maximum quantity of out-of-order crypto layer data to buffer.
     pub fn crypto_buffer_size(mut self, value: usize) -> Self {
-        self.0.crypto_buffer_size(value);
+        self.inner.crypto_buffer_size(value);
         self
     }
 
@@ -378,7 +407,7 @@ impl QuicTransportConfigBuilder {
     /// This allows passive observers to easily judge the round trip time of a connection, which can
     /// be useful for network administration but sacrifices a small amount of privacy.
     pub fn allow_spin(mut self, value: bool) -> Self {
-        self.0.allow_spin(value);
+        self.inner.allow_spin(value);
         self
     }
 
@@ -389,7 +418,7 @@ impl QuicTransportConfigBuilder {
     /// of all datagrams that have been received from the peer but not consumed by the application
     /// exceeds this value, old datagrams are dropped until it is no longer exceeded.
     pub fn datagram_receive_buffer_size(mut self, value: Option<usize>) -> Self {
-        self.0.datagram_receive_buffer_size(value);
+        self.inner.datagram_receive_buffer_size(value);
         self
     }
 
@@ -400,7 +429,7 @@ impl QuicTransportConfigBuilder {
     /// memory that may be consumed in that case. When the send buffer is full and a new datagram is
     /// sent, older datagrams are dropped until sufficient space is available.
     pub fn datagram_send_buffer_size(mut self, value: usize) -> Self {
-        self.0.datagram_send_buffer_size(value);
+        self.inner.datagram_send_buffer_size(value);
         self
     }
 
@@ -420,7 +449,7 @@ impl QuicTransportConfigBuilder {
         mut self,
         factory: Arc<dyn ControllerFactory + Send + Sync + 'static>,
     ) -> Self {
-        self.0.congestion_controller_factory(factory);
+        self.inner.congestion_controller_factory(factory);
         self
     }
 
@@ -435,7 +464,7 @@ impl QuicTransportConfigBuilder {
     /// disable GSO automatically when unavailable, but this can lead to spurious packet loss at
     /// startup, temporarily degrading performance.
     pub fn enable_segmentation_offload(mut self, enabled: bool) -> Self {
-        self.0.enable_segmentation_offload(enabled);
+        self.inner.enable_segmentation_offload(enabled);
         self
     }
 
@@ -444,7 +473,7 @@ impl QuicTransportConfigBuilder {
     /// This will aid peers in inferring their reachable address, which in most NATd networks
     /// will not be easily available to them.
     pub fn send_observed_address_reports(mut self, enabled: bool) -> Self {
-        self.0.send_observed_address_reports(enabled);
+        self.inner.send_observed_address_reports(enabled);
         self
     }
 
@@ -455,7 +484,7 @@ impl QuicTransportConfigBuilder {
     /// reports cannot be trusted. This, however, can aid the current endpoint in inferring its
     /// reachable address, which in most NATd networks will not be easily available.
     pub fn receive_observed_address_reports(mut self, enabled: bool) -> Self {
-        self.0.receive_observed_address_reports(enabled);
+        self.inner.receive_observed_address_reports(enabled);
         self
     }
 
@@ -477,7 +506,7 @@ impl QuicTransportConfigBuilder {
             );
             return self;
         }
-        self.0.max_concurrent_multipath_paths(max_concurrent);
+        self.inner.max_concurrent_multipath_paths(max_concurrent);
         self
     }
 
@@ -487,18 +516,23 @@ impl QuicTransportConfigBuilder {
     /// interact with the [`QuicTransportConfigBuilder::max_idle_timeout`], if the last path is
     /// abandoned the entire connection will be closed.
     ///
-    /// Note: values higher than `PATH_MAX_IDLE_TIMEOUT` (15 seconds) are clamped and a warning is logged.
+    /// ember: values up to 180 seconds are honored (default remains `PATH_MAX_IDLE_TIMEOUT`, 15 s)
+    /// so slow-keepalive auxiliary endpoints (e.g. relay keepers and scope underlays) can keep
+    /// idle paths alive without rapid probing; higher values are clamped. In [`Self::build`],
+    /// values below twice [`Self::default_path_keep_alive_interval`] are raised to that floor
+    /// (matching [`crate::endpoint::Builder::backup_path_timing`]).
     pub fn default_path_max_idle_timeout(mut self, timeout: Duration) -> Self {
-        if timeout > PATH_MAX_IDLE_TIMEOUT {
+        let timeout = if timeout > MAX_PATH_IDLE_TIMEOUT {
             warn!(
                 "QuicTransportConfig::default_path_max_idle must be at most {:?}, clamping",
-                PATH_MAX_IDLE_TIMEOUT
+                MAX_PATH_IDLE_TIMEOUT
             );
-            self.0
-                .default_path_max_idle_timeout(Some(PATH_MAX_IDLE_TIMEOUT));
-            return self;
-        }
-        self.0.default_path_max_idle_timeout(Some(timeout));
+            MAX_PATH_IDLE_TIMEOUT
+        } else {
+            timeout
+        };
+        self.default_path_max_idle_timeout = timeout;
+        self.inner.default_path_max_idle_timeout(Some(timeout));
         self
     }
 
@@ -509,16 +543,20 @@ impl QuicTransportConfigBuilder {
     /// [`QuicTransportConfigBuilder::keep_alive_interval`] will keep the connection active, with no
     /// control over which path is used for this.
     ///
-    /// Note: this method will ignore values higher than the recommended 5 seconds and will log a warning.
+    /// ember: values up to 60 seconds are honored (default remains `HEARTBEAT_INTERVAL`, 5 s) so
+    /// slow-keepalive auxiliary endpoints do not get silently reverted to 5 s heartbeats. In
+    /// [`Self::build`], [`Self::default_path_max_idle_timeout`] is raised to at least twice this
+    /// interval so a single lost keep-alive does not abandon an idle path.
     pub fn default_path_keep_alive_interval(mut self, interval: Duration) -> Self {
-        if interval > HEARTBEAT_INTERVAL {
+        if interval > MAX_PATH_KEEP_ALIVE {
             warn!(
                 "QuicTransportConfig::default_path_keep_alive must be at most {:?}, ignoring user supplied value",
-                HEARTBEAT_INTERVAL
+                MAX_PATH_KEEP_ALIVE
             );
             return self;
         }
-        self.0.default_path_keep_alive_interval(Some(interval));
+        self.default_path_keep_alive_interval = interval;
+        self.inner.default_path_keep_alive_interval(Some(interval));
         self
     }
 
@@ -542,7 +580,7 @@ impl QuicTransportConfigBuilder {
             );
             return self;
         }
-        self.0.max_remote_nat_traversal_addresses(max_addresses);
+        self.inner.max_remote_nat_traversal_addresses(max_addresses);
         self
     }
 
@@ -552,7 +590,7 @@ impl QuicTransportConfigBuilder {
     /// individual connections.
     #[cfg(feature = "qlog")]
     pub fn qlog_factory(mut self, factory: Arc<dyn QlogFactory>) -> Self {
-        self.0.qlog_factory(factory);
+        self.inner.qlog_factory(factory);
         self
     }
 
@@ -567,7 +605,7 @@ impl QuicTransportConfigBuilder {
     /// The files will be prefixed with `prefix`.
     #[cfg(feature = "qlog")]
     pub fn qlog_from_env(mut self, prefix: &str) -> Self {
-        self.0.qlog_from_env(prefix);
+        self.inner.qlog_from_env(prefix);
         self
     }
 
@@ -577,7 +615,7 @@ impl QuicTransportConfigBuilder {
     /// the specified directory.  The files will be prefixed with `prefix`.
     #[cfg(feature = "qlog")]
     pub fn qlog_from_path(mut self, path: impl AsRef<Path>, prefix: &str) -> Self {
-        self.0.qlog_from_path(path, prefix);
+        self.inner.qlog_from_path(path, prefix);
         self
     }
 }
@@ -712,5 +750,102 @@ impl ServerConfigBuilder {
     pub fn set_time_source(mut self, time_source: Arc<dyn TimeSource>) -> Self {
         self.inner.time_source(time_source);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_path_timing(cfg: &QuicTransportConfig, keep_alive: Duration, idle: Duration) {
+        let dbg = format!("{:?}", cfg.to_inner_arc());
+        assert!(
+            dbg.contains(&format!(
+                "default_path_keep_alive_interval: Some({keep_alive:?})"
+            )),
+            "unexpected keep-alive in {dbg}"
+        );
+        assert!(
+            dbg.contains(&format!("default_path_max_idle_timeout: Some({idle:?})")),
+            "unexpected idle timeout in {dbg}"
+        );
+    }
+
+    #[test]
+    fn default_path_timing_keeps_idle_at_least_twice_keep_alive() {
+        // Defaults remain unchanged.
+        assert_path_timing(
+            &QuicTransportConfig::default(),
+            HEARTBEAT_INTERVAL,
+            PATH_MAX_IDLE_TIMEOUT,
+        );
+
+        // Raising only keep-alive raises idle timeout to 2x keep-alive.
+        let cfg = QuicTransportConfig::builder()
+            .default_path_keep_alive_interval(Duration::from_secs(60))
+            .build();
+        assert_path_timing(&cfg, Duration::from_secs(60), Duration::from_secs(120));
+
+        // Either setter order enforces the 2x floor.
+        let cfg_keep_first = QuicTransportConfig::builder()
+            .default_path_keep_alive_interval(Duration::from_secs(60))
+            .default_path_max_idle_timeout(Duration::from_secs(30))
+            .build();
+        assert_path_timing(
+            &cfg_keep_first,
+            Duration::from_secs(60),
+            Duration::from_secs(120),
+        );
+
+        let cfg_idle_first = QuicTransportConfig::builder()
+            .default_path_max_idle_timeout(Duration::from_secs(30))
+            .default_path_keep_alive_interval(Duration::from_secs(60))
+            .build();
+        assert_path_timing(
+            &cfg_idle_first,
+            Duration::from_secs(60),
+            Duration::from_secs(120),
+        );
+
+        // Equal idle and keep-alive is also raised to 2x.
+        let cfg_equal = QuicTransportConfig::builder()
+            .default_path_keep_alive_interval(Duration::from_secs(60))
+            .default_path_max_idle_timeout(Duration::from_secs(60))
+            .build();
+        assert_path_timing(
+            &cfg_equal,
+            Duration::from_secs(60),
+            Duration::from_secs(120),
+        );
+
+        // Lowering keep-alive back before build avoids unnecessarily bumping idle timeout.
+        let cfg_lowered = QuicTransportConfig::builder()
+            .default_path_max_idle_timeout(Duration::from_secs(20))
+            .default_path_keep_alive_interval(Duration::from_secs(60))
+            .default_path_keep_alive_interval(Duration::from_secs(5))
+            .build();
+        assert_path_timing(
+            &cfg_lowered,
+            Duration::from_secs(5),
+            Duration::from_secs(20),
+        );
+
+        // Valid slow pairs are preserved in either order.
+        let cfg_valid = QuicTransportConfig::builder()
+            .default_path_max_idle_timeout(Duration::from_secs(180))
+            .default_path_keep_alive_interval(Duration::from_secs(60))
+            .build();
+        assert_path_timing(
+            &cfg_valid,
+            Duration::from_secs(60),
+            Duration::from_secs(180),
+        );
+
+        // Out-of-range keep-alive is ignored; out-of-range idle timeout is clamped.
+        let cfg_caps = QuicTransportConfig::builder()
+            .default_path_keep_alive_interval(Duration::from_secs(61))
+            .default_path_max_idle_timeout(Duration::from_secs(300))
+            .build();
+        assert_path_timing(&cfg_caps, HEARTBEAT_INTERVAL, MAX_PATH_IDLE_TIMEOUT);
     }
 }

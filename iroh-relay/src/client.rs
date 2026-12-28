@@ -56,7 +56,7 @@ static DSCP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// 0, as at the start, marks none: the sockets are then as they were. Process-wide, as it is a property of the
 /// machine's network, set before any endpoint binds; it changes no connection already open.
 ///
-/// Linux, Android and macOS; elsewhere it has no effect.
+/// Linux, Android, macOS and iOS; elsewhere it has no effect.
 pub fn set_dscp(dscp: u8) {
     DSCP.store(dscp & 0x3f, std::sync::atomic::Ordering::Relaxed);
 }

@@ -184,7 +184,12 @@ impl UdpLink {
 
 #[cfg(all(
     test,
-    any(target_os = "linux", target_os = "android", target_os = "macos")
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
 ))]
 mod mark_tests {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};

@@ -111,3 +111,18 @@ Across both modes, `wake` breaks actors out of `sleep_backoff` (up to 16 s), can
 handshakes (up to 10 s), interrupts blocked `run_sending` writes (up to 15 s) via an out-of-band watch signal, and
 pings already-open QUIC paths over any wake-recovering home relay once it finishes reconnecting (without altering
 `relay_lost` or reopening closed paths).
+
+A relay back after a wake (`Endpoint::wake`) has every connection still in its handshake send what it has unanswered at
+once (`HandshakeOnly` in `socket.rs`, `NetworkChangeHint::handshake_only` in noq-proto). Its Initial was lost in the dead
+relay connection, and it belongs to no remote yet that `ping_relay_paths` could reach, so it waited for its backed-off
+PTO: up to 2 s more. It is not `notify_quic_network_change`, which closes, reopens or migrates the paths of every
+connection. A resend is what one PTO sends, two probes; relays back in one status update cause one, and each relay causes
+at most one for a wake.
+
+`Endpoint::reconnect_relays_from_before_wake` is `wake(true)` for an old connection that did not answer after a wake: it
+leaves alone each relay whose connection, or dial on its way, was begun since the last wake, as it cannot have died in
+the sleep. That is counted in wakes (`WakeCount`, noted by `Endpoint::wake` and `Endpoint::note_wake`; `DialedInWake` for
+each relay), not in time, which stands still or jumps over a sleep. A dial that was under way as `wake` arrives is begun
+again by it, and is of that wake from then on. A connection completed between the process running again and the caller's
+`wake` or `note_wake` counts as of before the wake and is dialed again. `wake(true)` (the network changed, a retry, a long
+sleep) spares none.

@@ -59,7 +59,7 @@ use url::Url;
 
 use self::{
     remote_map::{RemoteMap, RemoteStateMessage},
-    transports::{RelayActorConfig, Transports},
+    transports::{RelayActorConfig, Transports, WakeCount, WakeKind},
 };
 #[cfg(not(wasm_browser))]
 use crate::dns::DnsResolver;
@@ -409,6 +409,8 @@ pub(crate) struct Socket {
 
     /// ember: whether relays are asked for their UDP way, read at each dial of one (`Endpoint::set_relay_udp`).
     pub(crate) relay_udp: Arc<AtomicBool>,
+    /// ember: how often the endpoint woke (`Endpoint::wake`, `Endpoint::note_wake`).
+    pub(crate) wakes: WakeCount,
 
     /// Metrics
     pub(crate) metrics: EndpointMetrics,
@@ -985,6 +987,7 @@ impl EndpointInner {
 
         let ipv6_reported = Arc::new(AtomicBool::new(false));
         let relay_udp = Arc::new(AtomicBool::new(relay_udp));
+        let wakes = WakeCount::default();
 
         // ember: the relays each remote is not to be reached through (`Endpoint::set_disabled_relays`) and those locally
         // removed (`Endpoint::remove_relay`).
@@ -997,6 +1000,7 @@ impl EndpointInner {
             dns_resolver: dns_resolver.clone(),
             proxy_url: proxy_url.clone(),
             relay_udp: relay_udp.clone(),
+            wakes: wakes.clone(),
             ipv6_reported: ipv6_reported.clone(),
             tls_config: tls_config.clone(),
             metrics: metrics.socket.clone(),
@@ -1087,6 +1091,7 @@ impl EndpointInner {
             ip_bind_addrs: transports.ip_bind_addrs(),
             tls_config: tls_config.clone(),
             relay_udp,
+            wakes,
             hooks,
             span: span.clone(),
             #[cfg(test)]
@@ -1440,11 +1445,11 @@ impl EndpointInner {
     }
 
     /// ember: wakes the endpoint after process suspension / foreground transition (`Endpoint::wake`).
-    pub(crate) async fn wake(&self, reconnect_relays: bool) {
+    pub(crate) async fn wake(&self, kind: WakeKind) {
         let (tx, rx) = oneshot::channel();
         if self
             .actor_sender
-            .send(ActorMessage::Wake(reconnect_relays, tx))
+            .send(ActorMessage::Wake(kind, tx))
             .await
             .is_ok()
         {
@@ -1661,8 +1666,8 @@ impl EndpointInner {
 enum ActorMessage {
     NetworkChange,
     /// ember: wakes transports, DNS, QUIC paths, and relays directly without netwatch diff suppression.
-    #[debug("Wake({_0})")]
-    Wake(bool, oneshot::Sender<()>),
+    #[debug("Wake({_0:?})")]
+    Wake(WakeKind, oneshot::Sender<()>),
     #[debug("ResolveRemote(..)")]
     ResolveRemote(
         EndpointAddr,
@@ -1791,6 +1796,24 @@ struct Actor {
     wake_ping_pending: BTreeMap<RelayUrl, WakePingState>,
 }
 
+/// ember: tells noq a relay is connected again, for its connections still in their handshake alone.
+///
+/// Not [`Actor::notify_quic_network_change`]: that one takes every path as moved. It closes and opens again those whose
+/// local address is gone, changes the remote CID of the others and starts holepunching, for direct connections and
+/// those over other relays too.
+#[derive(Debug)]
+struct HandshakeOnly;
+
+impl NetworkChangeHint for HandshakeOnly {
+    fn is_path_recoverable(&self, _path_id: noq::PathId, _path: noq_proto::FourTuple) -> bool {
+        true
+    }
+
+    fn handshake_only(&self) -> bool {
+        true
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum WakePingState {
     Armed { until: Instant },
@@ -1907,6 +1930,12 @@ impl Actor {
                                 .collect();
                             for url in ready {
                                 self.remote_map.on_relay_connected(&url).await;
+                            }
+                            // ember: once for all relays back in this update. A connection in its handshake
+                            // belongs to no remote yet, and its Initial may have gone into a dead connection.
+                            if !wake_ping_urls.is_empty() {
+                                self.endpoint
+                                    .handle_network_change(Some(Arc::new(HandshakeOnly)));
                             }
                             for url in wake_ping_urls {
                                 self.remote_map.ping_relay_paths(&url);
@@ -2046,8 +2075,9 @@ impl Actor {
     /// ember: wakes the endpoint directly after process suspension / foreground transition,
     /// bypassing `netwatch`'s debounce and interface-diff filter so half-open relay sockets and
     /// QUIC paths recover immediately even when local interfaces appear unchanged.
-    async fn handle_wake(&mut self, reconnect_relays: bool) {
-        debug!(reconnect_relays, "endpoint wake triggered");
+    async fn handle_wake(&mut self, kind: WakeKind) {
+        debug!(?kind, "endpoint wake triggered");
+        let reconnect_relays = kind.reconnects();
 
         // Only rebind IP sockets when proactively recovering after a network change, retry, or long
         // sleep (`reconnect_relays == true`). On `false` (same-network foreground return), keep the
@@ -2062,6 +2092,10 @@ impl Actor {
 
         let arm_until = Instant::now() + Duration::from_secs(5);
         for status in self.sock.home_relay_watch.clone().get() {
+            // (whether a connected one is dialed again is known only below, and is recorded there)
+            if kind == WakeKind::Unanswered && status.is_connected() {
+                continue;
+            }
             let state = if reconnect_relays || !status.is_connected() {
                 WakePingState::Reconnecting
             } else {
@@ -2070,14 +2104,24 @@ impl Actor {
             self.wake_ping_pending.insert(status.url().clone(), state);
         }
 
-        if n0_future::time::timeout(
+        let reconnected = n0_future::time::timeout(
             Duration::from_secs(5),
-            self.transports_network_change.wake_relays(reconnect_relays),
+            self.transports_network_change.wake_relays(kind),
         )
         .await
-        .is_err()
-        {
-            warn!(reconnect_relays, "wake_relays timed out after 5s");
+        .inspect_err(|_| warn!(?kind, "wake_relays timed out after 5s"))
+        .ok();
+        if kind == WakeKind::Unanswered {
+            // Those left as they are keep what they were waited for, if anything.
+            for status in self.sock.home_relay_watch.clone().get() {
+                if reconnected
+                    .as_ref()
+                    .is_none_or(|urls| urls.contains(status.url()))
+                {
+                    self.wake_ping_pending
+                        .insert(status.url().clone(), WakePingState::Reconnecting);
+                }
+            }
         }
 
         if reconnect_relays {
@@ -2206,8 +2250,8 @@ impl Actor {
             ActorMessage::NetworkChange => {
                 self.network_monitor.network_change().await.ok();
             }
-            ActorMessage::Wake(reconnect_relays, done) => {
-                self.handle_wake(reconnect_relays).await;
+            ActorMessage::Wake(kind, done) => {
+                self.handle_wake(kind).await;
                 done.send(()).ok();
             }
             ActorMessage::ReconnectRelays => {

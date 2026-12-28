@@ -21,7 +21,9 @@ use crate::endpoint::RelayStatus;
 
 mod actor;
 
-pub(crate) use self::actor::{Config as RelayActorConfig, Excludes, HomeRelayWatch, RelayConnectionState};
+pub(crate) use self::actor::{
+    Config as RelayActorConfig, Excludes, HomeRelayWatch, RelayConnectionState, WakeCount, WakeKind,
+};
 use self::actor::{RelayActor, RelayActorMessage, RelayRecvDatagram, RelaySendItem};
 
 /// ember: how many datagrams a relay transport queues each way, between its connections and its relay actor. A send
@@ -258,19 +260,18 @@ impl RelayNetworkChangeSender {
     }
 
     /// ember: wakes all active relay links after process suspension / foreground transition.
-    pub(super) async fn wake(&self, reconnect: bool) {
+    /// Returns the relays reconnected.
+    pub(super) async fn wake(&self, kind: WakeKind) -> Vec<RelayUrl> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self
             .sender
-            .send(RelayActorMessage::Wake {
-                reconnect,
-                done: tx,
-            })
+            .send(RelayActorMessage::Wake { kind, done: tx })
             .await
-            .is_ok()
+            .is_err()
         {
-            rx.await.ok();
+            return Vec::new();
         }
+        rx.await.unwrap_or_default()
     }
 
     pub(super) fn set_relay_entries(&self, entries: Vec<(RelayUrl, Vec<RelayUrl>)>) {

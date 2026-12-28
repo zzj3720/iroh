@@ -6,6 +6,7 @@
 #![cfg(not(wasm_browser))]
 
 use std::{
+    collections::BTreeMap,
     ops::Range,
     sync::{
         Arc, Mutex,
@@ -41,6 +42,11 @@ struct BlackholeRelay {
 
 impl BlackholeRelay {
     async fn start(upstream_url: &RelayUrl) -> Result<Self> {
+        Self::start_slow(upstream_url, Duration::ZERO).await
+    }
+
+    /// With `delay` added to whatever goes through, each way.
+    async fn start_slow(upstream_url: &RelayUrl, delay: Duration) -> Result<Self> {
         let upstream = format!(
             "{}:{}",
             upstream_url.host_str().expect("host"),
@@ -109,6 +115,7 @@ impl BlackholeRelay {
                                             if is_blackholed() {
                                                 continue;
                                             }
+                                            time::sleep(delay).await;
                                             if writer.write_all(&buf[..n]).await.is_err() {
                                                 break;
                                             }
@@ -633,5 +640,288 @@ async fn wake_false_preserves_direct_udp_port() -> Result {
     );
 
     ep.close().await;
+    Ok(())
+}
+
+/// Binds a server and a client to `relays`, and says which connections of each proxy are the client's.
+async fn bind_pair(
+    seed: u8,
+    proxies: &[&BlackholeRelay],
+) -> Result<(Endpoint, Endpoint, Vec<Range<u64>>)> {
+    let urls: Vec<_> = proxies.iter().map(|proxy| proxy.url.clone()).collect();
+    let relays = RelayMap::from_iter(urls.clone());
+    let every = proxies.len() > 1;
+    let server = bind_relay_only_endpoint(seed, relays.clone(), every).await?;
+    wait_home_connected(&server, &urls).await?;
+    let start: Vec<_> = proxies.iter().map(|proxy| proxy.accepted()).collect();
+    let client = bind_relay_only_endpoint(seed + 1, relays, every).await?;
+    wait_home_connected(&client, &urls).await?;
+    // Let the first ping of each connection measure its round trip.
+    time::sleep(Duration::from_millis(100)).await;
+    let ranges = proxies
+        .iter()
+        .zip(start)
+        .map(|(proxy, start)| start..proxy.accepted())
+        .collect();
+    Ok((server, client, ranges))
+}
+
+/// How often each home relay's connection was lost and made, from its status: the proxy's `accepted` also counts net
+/// report's own HTTPS probes, which a wake sends.
+struct Links {
+    /// (lost, made)
+    seen: Arc<Mutex<BTreeMap<RelayUrl, (u64, u64)>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Links {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Links {
+    fn of(ep: &Endpoint) -> Self {
+        let mut watch = ep.home_relay_status();
+        let mut up: BTreeMap<RelayUrl, bool> = watch
+            .get()
+            .iter()
+            .map(|s| (s.url().clone(), s.is_connected()))
+            .collect();
+        let seen = Arc::new(Mutex::new(BTreeMap::<RelayUrl, (u64, u64)>::new()));
+        let task = tokio::spawn({
+            let seen = seen.clone();
+            async move {
+                while let Ok(statuses) = watch.updated().await {
+                    let mut seen = seen.lock().expect("poisoned");
+                    for status in statuses {
+                        let now = status.is_connected();
+                        let was = up.insert(status.url().clone(), now).unwrap_or(false);
+                        let counts = seen.entry(status.url().clone()).or_default();
+                        counts.0 += u64::from(was && !now);
+                        counts.1 += u64::from(!was && now);
+                    }
+                }
+            }
+        });
+        Self { seen, task }
+    }
+
+    /// (lost, made) of `proxy` until now.
+    fn counts(&self, proxy: &BlackholeRelay) -> (u64, u64) {
+        let seen = self.seen.lock().expect("poisoned");
+        seen.get(&proxy.url).copied().unwrap_or_default()
+    }
+
+    /// Until `proxy` was made `times` times.
+    async fn made(&self, proxy: &BlackholeRelay, times: u64) -> Result<()> {
+        time::timeout(Duration::from_secs(5), async {
+            while self.counts(proxy).1 < times {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .anyerr()
+    }
+}
+
+/// A connection begun while the relay connection was dead already, though nobody knew, is through one handshake after
+/// the relay is back: its Initial is sent again at once, not once its PTO is due (1 s after it was sent, then 3 s).
+#[tokio::test]
+async fn wake_resends_handshake_lost_in_dead_relay() -> Result {
+    let (_map, real_url, _relay) = run_relay_server_with(false).await?;
+    let proxy = BlackholeRelay::start(&real_url).await?;
+    let (server, client, dead) = bind_pair(91, &[&proxy]).await?;
+    let server_addr = server.addr();
+    let server_task = spawn_echo_server(server);
+
+    proxy.blackhole_range(dead[0].clone());
+    let connecting = tokio::spawn({
+        let client = client.clone();
+        async move { client.connect(server_addr, TEST_ALPN).await }
+    });
+    // The Initial and its first PTO are lost in the dead connection: the next is due 2 s after that.
+    time::sleep(Duration::from_millis(1200)).await;
+    assert!(!connecting.is_finished());
+
+    let links = Links::of(&client);
+    client.wake(false).await;
+    links.made(&proxy, 1).await?;
+    let back = time::Instant::now();
+    let conn = time::timeout(Duration::from_secs(5), connecting)
+        .await
+        .anyerr()?
+        .anyerr()??;
+    let handshake_ms = back.elapsed().as_millis();
+    println!("WAKE-BENCH handshake_after_relay_back_ms={handshake_ms}");
+    assert!(
+        handshake_ms < 500,
+        "the Initial waited for its PTO: {handshake_ms}ms after the relay was back"
+    );
+    echo_on_new_stream(&conn, 1).await?;
+
+    conn.close(0u8.into(), b"done");
+    client.close().await;
+    server_task.abort();
+    Ok(())
+}
+
+/// The dead relay was dialed again since the wake. An old connection left unanswered does not have that new relay
+/// connection dropped; the network changing, a retry or a long sleep does.
+#[tokio::test]
+async fn unanswered_link_keeps_relay_dialed_since_wake() -> Result {
+    let (_map, real_url, _relay) = run_relay_server_with(false).await?;
+    let proxy = BlackholeRelay::start(&real_url).await?;
+    let (server, client, dead) = bind_pair(93, &[&proxy]).await?;
+    let server_addr = server.addr();
+    let server_task = spawn_echo_server(server);
+    let conn = client.connect(server_addr, TEST_ALPN).await?;
+    echo_on_new_stream(&conn, 1).await?;
+
+    proxy.blackhole_range(dead[0].clone());
+    let links = Links::of(&client);
+    client.wake(false).await;
+    links.made(&proxy, 1).await?;
+
+    client.reconnect_relays_from_before_wake().await;
+    echo_on_new_stream(&conn, 2).await?;
+    time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        links.counts(&proxy),
+        (1, 1),
+        "the relay just back was dropped"
+    );
+
+    client.wake(true).await;
+    links.made(&proxy, 2).await?;
+    echo_on_new_stream(&conn, 3).await?;
+
+    // That was a wake too: what it dialed is spared, until the next.
+    client.reconnect_relays_from_before_wake().await;
+    time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(links.counts(&proxy), (2, 2));
+    client.note_wake();
+    client.reconnect_relays_from_before_wake().await;
+    links.made(&proxy, 3).await?;
+    echo_on_new_stream(&conn, 4).await?;
+
+    conn.close(0u8.into(), b"done");
+    client.close().await;
+    server_task.abort();
+    Ok(())
+}
+
+/// A relay slow but alive is not dropped by the check of a wake, nor is a connection through it disturbed.
+#[tokio::test]
+async fn wake_keeps_slow_relay() -> Result {
+    let (_map, real_url, _relay) = run_relay_server_with(false).await?;
+    let proxy = BlackholeRelay::start_slow(&real_url, Duration::from_millis(100)).await?;
+    let (server, client, _) = bind_pair(95, &[&proxy]).await?;
+    let server_addr = server.addr();
+    let server_task = spawn_echo_server(server);
+    let conn = client.connect(server_addr, TEST_ALPN).await?;
+    echo_on_new_stream(&conn, 1).await?;
+    // Let a ping measure the slow round trip.
+    time::sleep(Duration::from_millis(500)).await;
+
+    let links = Links::of(&client);
+    client.wake(false).await;
+    echo_on_new_stream(&conn, 2).await?;
+    time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        links.counts(&proxy),
+        (0, 0),
+        "a relay slow but alive was dropped"
+    );
+    echo_on_new_stream(&conn, 3).await?;
+
+    conn.close(0u8.into(), b"done");
+    client.close().await;
+    server_task.abort();
+    Ok(())
+}
+
+/// One relay of several died. Only it is dialed again, both by the check and for the unanswered link, and connections
+/// to other peers through the others go on meanwhile. (The relay alive is of before the wake, so an unanswered link
+/// would have it dialed again; here nothing asks for that before the check found the dead one.)
+#[tokio::test]
+async fn wake_with_one_dead_relay_leaves_other_peers_alone() -> Result {
+    let (_map_a, real_a, _relay_a) = run_relay_server_with(false).await?;
+    let (_map_b, real_b, _relay_b) = run_relay_server_with(false).await?;
+    let dying = BlackholeRelay::start(&real_a).await?;
+    let alive = BlackholeRelay::start(&real_b).await?;
+    let (first, client, dead) = bind_pair(97, &[&dying, &alive]).await?;
+    let both = RelayMap::from_iter([dying.url.clone(), alive.url.clone()]);
+    let second = bind_relay_only_endpoint(99, both, true).await?;
+    wait_home_connected(&second, &[dying.url.clone(), alive.url.clone()]).await?;
+    let (first_addr, second_addr) = (first.addr(), second.addr());
+    let tasks = [spawn_echo_server(first), spawn_echo_server(second)];
+    let first = client.connect(first_addr, TEST_ALPN).await?;
+    let second = client.connect(second_addr, TEST_ALPN).await?;
+    echo_on_new_stream(&first, 1).await?;
+    echo_on_new_stream(&second, 1).await?;
+
+    dying.blackhole_range(dead[0].clone());
+    let links = Links::of(&client);
+    client.wake(false).await;
+    for seq in 2..=6 {
+        for conn in [&first, &second] {
+            time::timeout(Duration::from_secs(2), echo_on_new_stream(conn, seq))
+                .await
+                .anyerr()??;
+        }
+    }
+    links.made(&dying, 1).await?;
+    time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(links.counts(&alive), (0, 0), "the relay alive was dropped");
+    assert_eq!(links.counts(&dying), (1, 1));
+    assert!(first.close_reason().is_none() && second.close_reason().is_none());
+
+    first.close(0u8.into(), b"done");
+    second.close(0u8.into(), b"done");
+    client.close().await;
+    for task in tasks {
+        task.abort();
+    }
+    Ok(())
+}
+
+/// Several relays back one after another send a waiting handshake again a few times, not in a burst.
+#[tokio::test]
+async fn relays_back_in_turn_do_not_burst() -> Result {
+    let mut relays = Vec::new();
+    let mut proxies = Vec::new();
+    for _ in 0..3 {
+        let (map, url, relay) = run_relay_server_with(false).await?;
+        proxies.push(BlackholeRelay::start(&url).await?);
+        relays.push((map, relay));
+    }
+    let (server, client, dead) = bind_pair(101, &proxies.iter().collect::<Vec<_>>()).await?;
+    // Nobody answers at this id: the handshake stays unanswered through all of it.
+    let mut nobody = server.addr();
+    nobody.id = SecretKey::from_bytes(&[103; 32]).public();
+    for (proxy, dead) in proxies.iter().zip(dead) {
+        proxy.blackhole_range(dead);
+    }
+    let connecting = tokio::spawn({
+        let client = client.clone();
+        async move { client.connect(nobody, TEST_ALPN).await }
+    });
+    time::sleep(Duration::from_millis(1200)).await;
+    let before = client.metrics().socket.send_relay.get();
+    client.wake(false).await;
+    let urls: Vec<_> = proxies.iter().map(|proxy| proxy.url.clone()).collect();
+    time::sleep(Duration::from_millis(400)).await;
+    wait_home_connected(&client, &urls).await?;
+    time::sleep(Duration::from_millis(200)).await;
+    let sent = client.metrics().socket.send_relay.get() - before;
+    println!("WAKE-BENCH relays_back_in_turn sent_bytes={sent}");
+    // At most two Initials (what one PTO sends) for each of the 3 relays back and for one PTO, each over the 3 relays.
+    assert!(sent > 0, "the handshake was not sent again");
+    assert!(sent <= (3 + 1) * 2 * 3 * 1200, "{sent} bytes sent");
+
+    connecting.abort();
+    client.close().await;
+    server.close().await;
     Ok(())
 }

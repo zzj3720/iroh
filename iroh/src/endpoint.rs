@@ -74,8 +74,10 @@ use crate::{
     metrics::EndpointMetrics,
     socket::{
         self, EndpointInner, RemoteStateActorStoppedError, StaticConfig,
-        biased_rtt_path_selector::BiasedRttPathSelector, mapped_addrs::MappedAddr,
-        remote_map::PathSelector, transports::RelayConnectionState,
+        biased_rtt_path_selector::BiasedRttPathSelector,
+        mapped_addrs::MappedAddr,
+        remote_map::PathSelector,
+        transports::{RelayConnectionState, WakeKind},
     },
     tls::{self, DEFAULT_MAX_TLS_TICKETS, misc::RustlsTokenKey},
 };
@@ -1879,7 +1881,41 @@ impl Endpoint {
             debug!("Attempting to wake a closed endpoint. Ignoring.");
             return;
         }
-        self.inner.wake(reconnect_relays).await;
+        self.note_wake();
+        self.inner
+            .wake(if reconnect_relays {
+                WakeKind::Reconnect
+            } else {
+                WakeKind::Check
+            })
+            .await;
+    }
+
+    /// ember: notes that the process woke, without checking or reconnecting anything.
+    ///
+    /// For a caller that first asks its own connections whether they still answer:
+    /// [`Self::reconnect_relays_from_before_wake`] tells relay connections of before the wake from those after it by
+    /// this. [`Self::wake`] notes it too.
+    pub fn note_wake(&self) {
+        self.inner.wakes.note();
+    }
+
+    /// ember: as `wake(true)`, for when a connection of before the last wake did not answer, but leaves alone each relay
+    /// whose connection, or the dial for it now on its way, was begun since that wake ([`Self::wake`] or
+    /// [`Self::note_wake`]).
+    ///
+    /// A relay connection that died in the background is often noticed and dialed again within the time the old
+    /// connection is given to answer. Dropping that new one would send whatever waits for it back to the start. Where
+    /// the network changed, a person retries or the process slept long, use `wake(true)`, which spares none.
+    ///
+    /// Without any wake noted, this reconnects every relay. If the endpoint is closed, this method logs a debug message
+    /// and ignores the request.
+    pub async fn reconnect_relays_from_before_wake(&self) {
+        if self.is_closed() {
+            debug!("Attempting to wake a closed endpoint. Ignoring.");
+            return;
+        }
+        self.inner.wake(WakeKind::Unanswered).await;
     }
 
     // # Methods to update internal state.

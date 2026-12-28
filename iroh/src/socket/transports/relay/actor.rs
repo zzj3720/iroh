@@ -33,7 +33,7 @@ use std::{
     pin::{Pin, pin},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -242,6 +242,8 @@ struct ActiveRelayActor {
     last_wake_gen: u64,
     /// ember: completed once `wake(true)` has dropped the previous socket and entered dialing.
     pending_wake_ack: Option<oneshot::Sender<()>>,
+    /// ember: in which wake its connection was dialed (`Endpoint::reconnect_relays_from_before_wake`).
+    dialed: DialedInWake,
     metrics: Arc<SocketMetrics>,
     my_relay: HomeRelayWatch,
 }
@@ -476,6 +478,7 @@ impl ActiveRelayActor {
             wake_signal,
             last_wake_gen: 0,
             pending_wake_ack: None,
+            dialed: DialedInWake::default(),
             metrics,
             my_relay,
         }
@@ -483,6 +486,11 @@ impl ActiveRelayActor {
 
     fn set_wake_signal(&mut self, wake_signal: watch::Receiver<(u64, bool)>) {
         self.wake_signal = wake_signal;
+    }
+
+    /// ember: shares with the [`RelayActor`] in which wake this relay's connection was dialed.
+    fn set_dialed(&mut self, dialed: DialedInWake) {
+        self.dialed = dialed;
     }
 
     fn take_wake_gen(&mut self, wake_gen: u64) -> bool {
@@ -916,6 +924,7 @@ impl ActiveRelayActor {
         let mut backoff = Self::build_backoff();
 
         while let Err(err) = self.run_once().await {
+            self.dialed.ended();
             warn!("{err:#}");
             let was_established = matches!(err, RelayConnectionError::Established { .. });
             let is_reconnect = matches!(
@@ -1279,6 +1288,7 @@ impl ActiveRelayActor {
     /// forever.
     // This is using `impl Future` to return a future without a reference to self.
     fn dial_relay(&self) -> impl Future<Output = Result<Client, DialError>> + use<> {
+        self.dialed.begun();
         let client_builder = self.relay_client_builder.clone();
         // ember: the UDP way asked for as the endpoint says now (`Endpoint::set_relay_udp`).
         #[cfg(not(wasm_browser))]
@@ -1862,11 +1872,11 @@ pub(super) enum RelayActorMessage {
     /// using RTT-based timeouts instead of the default 5s ping timeout.
     CheckConnectionAfterNetworkChange,
     /// ember: wake all active relay links after process suspension / foreground transition
-    /// (`Endpoint::wake`). When `reconnect` is `true`, replies on `done` once every active relay
-    /// has dropped its previous socket and entered dialing.
+    /// (`Endpoint::wake`). Replies on `done` with the relays reconnected, once each has dropped its previous socket and
+    /// entered dialing.
     Wake {
-        reconnect: bool,
-        done: oneshot::Sender<()>,
+        kind: WakeKind,
+        done: oneshot::Sender<Vec<RelayUrl>>,
     },
     #[cfg(test)]
     HasActiveRelay(RelayUrl, oneshot::Sender<bool>),
@@ -1882,6 +1892,75 @@ pub(crate) struct RelaySendItem {
     pub(crate) datagrams: Datagrams,
     /// ember: when it was queued to be sent, if it is to be dropped after waiting `MAX_SEND_DATAGRAM_WAIT`.
     pub(crate) queued: Option<Instant>,
+}
+
+/// ember: what a wake asks of the relay connections (`Endpoint::wake`, `Endpoint::reconnect_relays_from_before_wake`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WakeKind {
+    /// Each is pinged at once and given a short time to answer.
+    Check,
+    /// A connection of before the wake did not answer: each dialed before the wake is dialed again, those dialed since
+    /// are left as they are.
+    Unanswered,
+    /// Each is dialed again, whenever it was dialed: the network changed, a person retries, or the process slept long.
+    Reconnect,
+}
+
+impl WakeKind {
+    pub(crate) fn reconnects(self) -> bool {
+        !matches!(self, Self::Check)
+    }
+}
+
+/// ember: how often the endpoint woke, shared by its relay transports.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WakeCount(Arc<AtomicU64>);
+
+impl WakeCount {
+    /// The process woke: connections dialed until now may have died while it slept.
+    pub(crate) fn note(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn get(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// ember: during which wake (`WakeCount`) a relay's connection, or the dial for it on its way, was begun.
+///
+/// Counted in wakes, not measured in time: a clock stands still or jumps while the process sleeps, and a dial's age says
+/// nothing of whether the process slept since.
+#[derive(Debug, Clone, Default)]
+struct DialedInWake {
+    wakes: WakeCount,
+    /// The count as the dial began; 0 with neither a connection nor a dial, or one from before the first wake.
+    begun_in: Arc<AtomicU64>,
+}
+
+impl DialedInWake {
+    fn new(wakes: WakeCount) -> Self {
+        Self {
+            wakes,
+            begun_in: Default::default(),
+        }
+    }
+
+    /// A dial begins, in place of any connection or dial before it.
+    fn begun(&self) {
+        self.begun_in.store(self.wakes.get(), Ordering::SeqCst);
+    }
+
+    /// The connection ended or its dial failed.
+    fn ended(&self) {
+        self.begun_in.store(0, Ordering::SeqCst);
+    }
+
+    /// Whether there is a connection or a dial, and it was begun since the endpoint last woke.
+    fn since_last_wake(&self) -> bool {
+        let begun_in = self.begun_in.load(Ordering::SeqCst);
+        begun_in != 0 && begun_in == self.wakes.get()
+    }
 }
 
 pub(super) struct RelayActor {
@@ -1911,6 +1990,8 @@ pub(crate) struct Config {
     pub proxy_url: Option<Url>,
     /// ember: whether relays are asked for their UDP way, read at each dial.
     pub relay_udp: Arc<AtomicBool>,
+    /// ember: how often the endpoint woke (`Endpoint::wake`, `Endpoint::note_wake`).
+    pub wakes: WakeCount,
     /// If the last net_report report, reports IPv6 to be available.
     pub ipv6_reported: Arc<AtomicBool>,
     pub tls_config: rustls::ClientConfig,
@@ -2192,9 +2273,9 @@ impl RelayActor {
             RelayActorMessage::CheckConnectionAfterNetworkChange => {
                 self.check_connection_after_network_change().await;
             }
-            RelayActorMessage::Wake { reconnect, done } => {
-                self.wake_active_relays(reconnect).await;
-                done.send(()).ok();
+            RelayActorMessage::Wake { kind, done } => {
+                let reconnected = self.wake_active_relays(kind).await;
+                done.send(reconnected).ok();
             }
             RelayActorMessage::RemoveRelay(url, done) => {
                 self.remove_relay(url).await;
@@ -2512,6 +2593,8 @@ impl RelayActor {
         let mut actor = ActiveRelayActor::new(opts);
         let (wake_tx, wake_rx) = watch::channel((0u64, false));
         actor.set_wake_signal(wake_rx);
+        let dialed = DialedInWake::new(self.config.wakes.clone());
+        actor.set_dialed(dialed.clone());
         actor.start_entry_probes(inbox_tx.clone());
         self.active_relay_tasks.spawn(
             async move {
@@ -2523,6 +2606,7 @@ impl RelayActor {
             stop,
             endpoints_present,
             wake_signal: wake_tx,
+            dialed,
             inbox_addr: inbox_tx,
             datagrams_send_queue: send_datagram_tx,
         };
@@ -2536,8 +2620,28 @@ impl RelayActor {
     }
 
     /// ember: wakes all active relay actors after process suspension / foreground transition.
-    async fn wake_active_relays(&mut self, reconnect: bool) {
+    ///
+    /// Returns the relays reconnected. [`WakeKind::Unanswered`] leaves out those dialing or connected since the last
+    /// wake: their connection cannot have died while the process slept, and dialing it again only costs whatever waits
+    /// for it another round of handshakes. One in its backoff has no connection and is dialed at once.
+    async fn wake_active_relays(&mut self, kind: WakeKind) -> Vec<RelayUrl> {
         self.reap_active_relays();
+        let reconnect = kind.reconnects();
+        let relays: Vec<(RelayUrl, ActiveRelayHandle)> = self
+            .active_relays
+            .iter()
+            .filter(|(url, handle)| {
+                let kept = kind == WakeKind::Unanswered && handle.dialed.since_last_wake();
+                if kept {
+                    debug!(%url, "dialed since the last wake, left as it is");
+                }
+                !kept
+            })
+            .map(|(url, handle)| (url.clone(), handle.clone()))
+            .collect();
+        if relays.is_empty() {
+            return Vec::new();
+        }
         self.wake_gen = self.wake_gen.wrapping_add(1);
         let wake_gen = self.wake_gen;
 
@@ -2556,11 +2660,11 @@ impl RelayActor {
         let local_ips = Vec::new();
 
         // Interrupt any actor blocked in `run_sending` first (non-blocking).
-        for handle in self.active_relays.values() {
+        for (_, handle) in &relays {
             handle.wake_signal.send_replace((wake_gen, reconnect));
         }
 
-        let send_futs = self.active_relays.values().map(|handle| {
+        let send_futs = relays.iter().map(|(_, handle)| {
             let local_ips = local_ips.clone();
             async move {
                 let (ack, rx) = if reconnect {
@@ -2586,6 +2690,11 @@ impl RelayActor {
             }
         });
         n0_future::join_all(send_futs).await;
+        if reconnect {
+            relays.into_iter().map(|(url, _)| url).collect()
+        } else {
+            Vec::new()
+        }
     }
 
     /// Closes the relay connections not originating from a local IP address.
@@ -2678,6 +2787,8 @@ struct ActiveRelayHandle {
     endpoints_present: EndpointsPresent,
     /// ember: out-of-band wake signal interrupting `ActiveRelayActor::run_sending`.
     wake_signal: watch::Sender<(u64, bool)>,
+    /// ember: in which wake its connection was dialed, read without asking the actor.
+    dialed: DialedInWake,
     inbox_addr: mpsc::Sender<ActiveRelayMessage>,
     datagrams_send_queue: mpsc::Sender<RelaySendItem>,
 }
@@ -2713,10 +2824,10 @@ mod tests {
     use tracing::{Instrument, info, info_span};
 
     use super::{
-        ActiveRelayActor, ActiveRelayActorOptions, ActiveRelayHandle, ActiveRelayMessage,
-        Config, HomeRelayWatch, MAX_SEND_DATAGRAM_WAIT, RELAY_INACTIVE_CLEANUP_TIME, RelayActor,
-        RelayConnectionOptions, RelayConnectionState, RelayRecvDatagram, RelaySendItem,
-        UNDELIVERABLE_DATAGRAM_TIMEOUT,
+        ActiveRelayActor, ActiveRelayActorOptions, ActiveRelayHandle, ActiveRelayMessage, Config,
+        DialedInWake, HomeRelayWatch, MAX_SEND_DATAGRAM_WAIT, RELAY_INACTIVE_CLEANUP_TIME,
+        RelayActor, RelayConnectionOptions, RelayConnectionState, RelayRecvDatagram, RelaySendItem,
+        UNDELIVERABLE_DATAGRAM_TIMEOUT, WakeCount, WakeKind,
     };
 
     /// ember: a probe of an entrance hands the endpoint's issued token on to its own identity, leaves a shared token as
@@ -2749,7 +2860,7 @@ mod tests {
         let original: iroh_relay::RelayMap = [allowed.clone(), forbidden.clone()].into_iter().collect();
         let config = Config {
             my_relay: HomeRelayWatch::default(), secret_key: SecretKey::generate(),
-            dns_resolver: DnsResolver::new(), proxy_url: None, relay_udp: Default::default(),
+            dns_resolver: DnsResolver::new(), proxy_url: None, relay_udp: Default::default(), wakes: Default::default(),
             ipv6_reported: Arc::new(AtomicBool::new(false)),
             tls_config: CaTlsConfig::insecure_skip_verify().client_config(default_provider()).unwrap(),
             metrics: Default::default(), relay_map: original,
@@ -3374,6 +3485,7 @@ mod tests {
             dns_resolver: DnsResolver::new(),
             proxy_url: None,
             relay_udp: Default::default(),
+            wakes: Default::default(),
             ipv6_reported: Arc::new(AtomicBool::new(false)),
             tls_config: CaTlsConfig::insecure_skip_verify()
                 .client_config(default_provider())
@@ -3517,6 +3629,7 @@ mod tests {
             dns_resolver: DnsResolver::new(),
             proxy_url: None,
             relay_udp: Default::default(),
+            wakes: Default::default(),
             ipv6_reported: Arc::new(AtomicBool::new(false)),
             tls_config: CaTlsConfig::insecure_skip_verify()
                 .client_config(default_provider())
@@ -3546,6 +3659,7 @@ mod tests {
             stop: CancellationToken::new(),
             endpoints_present: Default::default(),
             wake_signal,
+            dialed: Default::default(),
             inbox_addr,
             datagrams_send_queue,
         };
@@ -5799,5 +5913,312 @@ mod tests {
         );
 
         cancel.cancel();
+    }
+
+    /// ember: a relay reached through a TCP proxy that counts the connections made to it and can hold or drop them.
+    struct GatedRelay {
+        url: RelayUrl,
+        gate: Arc<std::sync::atomic::AtomicU8>,
+        accepted: Arc<std::sync::atomic::AtomicUsize>,
+        _proxy: AbortOnDropHandle<()>,
+        _server: iroh_relay::server::Server,
+    }
+
+    const FORWARD: u8 = 0;
+    /// The connection is taken and never answered: a dial takes until it times out.
+    const HOLD: u8 = 1;
+    /// The connection is taken and closed: a dial fails at once.
+    const DROP: u8 = 2;
+
+    impl GatedRelay {
+        async fn start(gate: u8) -> Result<Self> {
+            use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+            let (_map, real_url, server) = test_utils::run_relay_server().await?;
+            let upstream = format!(
+                "{}:{}",
+                real_url.host_str().expect("host"),
+                real_url.port().expect("port")
+            );
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .std_context("bind gated relay")?;
+            let url = format!(
+                "https://127.0.0.1:{}",
+                listener.local_addr().std_context("local addr")?.port()
+            )
+            .parse()
+            .expect("url");
+            let gate = Arc::new(AtomicU8::new(gate));
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let proxy = tokio::spawn({
+                let gate = gate.clone();
+                let accepted = accepted.clone();
+                async move {
+                    let mut held = Vec::new();
+                    while let Ok((mut down, _)) = listener.accept().await {
+                        accepted.fetch_add(1, Ordering::SeqCst);
+                        match gate.load(Ordering::SeqCst) {
+                            HOLD => held.push(down),
+                            DROP => drop(down),
+                            _ => {
+                                let Ok(mut up) = tokio::net::TcpStream::connect(&upstream).await
+                                else {
+                                    continue;
+                                };
+                                tokio::spawn(async move {
+                                    tokio::io::copy_bidirectional(&mut down, &mut up).await.ok();
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+            Ok(Self {
+                url,
+                gate,
+                accepted,
+                _proxy: AbortOnDropHandle::new(proxy),
+                _server: server,
+            })
+        }
+
+        fn set(&self, gate: u8) {
+            self.gate.store(gate, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn accepted(&self) -> usize {
+            self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        async fn wait_accepted(&self, count: usize) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while self.accepted() < count {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{} of {count} dials", self.accepted()));
+        }
+    }
+
+    /// ember: a [`RelayActor`] with a connection actor for each of `relays`, which do not probe entrances.
+    fn relay_actor_to(relays: &[&GatedRelay]) -> (RelayActor, mpsc::Receiver<RelayRecvDatagram>) {
+        let urls = relays.iter().map(|relay| {
+            iroh_relay::RelayConfig::new(relay.url.clone(), None).without_entry_probes()
+        });
+        let config = test_config(iroh_relay::RelayMap::from_iter(urls), Vec::new());
+        let (received, rx) = mpsc::channel(64);
+        let mut actor = RelayActor::new(config, received, CancellationToken::new());
+        for relay in relays {
+            actor
+                .active_relay_handle(relay.url.clone())
+                .expect("relay allowed");
+        }
+        (actor, rx)
+    }
+
+    /// Whether the relay's actor answers from a live connection.
+    async fn wait_connected(actor: &RelayActor, relay: &GatedRelay) {
+        let handle = &actor.active_relays[&relay.url];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (tx, rx) = oneshot::channel();
+                handle
+                    .inbox_addr
+                    .send(ActiveRelayMessage::GetLocalAddr(tx))
+                    .await
+                    .ok();
+                if matches!(rx.await, Ok(Some(_))) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("relay connects");
+    }
+
+    /// As `Endpoint::wake` and `Endpoint::reconnect_relays_from_before_wake` ask it. Bounded well below a dial's own
+    /// timeout, so that none of them waits for one.
+    async fn wake(actor: &mut RelayActor, kind: WakeKind) -> Vec<RelayUrl> {
+        if kind != WakeKind::Unanswered {
+            actor.config.wakes.note();
+        }
+        tokio::time::timeout(Duration::from_secs(2), actor.wake_active_relays(kind))
+            .await
+            .expect("wake answered")
+    }
+
+    /// Long enough for a dial that should not be made to reach the local proxy.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    #[test]
+    fn dialed_in_wake_counts_wakes() {
+        let wakes = WakeCount::default();
+        let dialed = DialedInWake::new(wakes.clone());
+        assert!(!dialed.since_last_wake(), "neither a connection nor a dial");
+        dialed.begun();
+        assert!(
+            !dialed.since_last_wake(),
+            "never woke: not known to be of after a wake"
+        );
+        wakes.note();
+        assert!(!dialed.since_last_wake(), "of before the wake");
+        dialed.begun();
+        assert!(dialed.since_last_wake());
+        dialed.ended();
+        assert!(!dialed.since_last_wake(), "failed or lost since");
+        dialed.begun();
+        wakes.note();
+        assert!(!dialed.since_last_wake(), "of the wake before this one");
+    }
+
+    /// ember: an unanswered link has the connections of before the wake dialed again, and leaves the one of another
+    /// relay dialed since; a wake that asks for all spares neither.
+    #[tokio::test]
+    #[traced_test]
+    async fn unanswered_wake_spares_only_relays_dialed_since() -> Result {
+        let died = GatedRelay::start(FORWARD).await?;
+        let slow = GatedRelay::start(FORWARD).await?;
+        let (mut actor, _rx) = relay_actor_to(&[&died, &slow]);
+        wait_connected(&actor, &died).await;
+        wait_connected(&actor, &slow).await;
+        assert_eq!((died.accepted(), slow.accepted()), (1, 1));
+
+        // The process wakes; one relay is found dead and dialed again, the other's connection stays.
+        actor.config.wakes.note();
+        actor.active_relays[&died.url]
+            .inbox_addr
+            .send(ActiveRelayMessage::Reconnect)
+            .await
+            .std_context("reconnect")?;
+        died.wait_accepted(2).await;
+        wait_connected(&actor, &died).await;
+
+        assert_eq!(
+            wake(&mut actor, WakeKind::Unanswered).await,
+            vec![slow.url.clone()]
+        );
+        slow.wait_accepted(2).await;
+        wait_connected(&actor, &slow).await;
+        settle().await;
+        assert_eq!((died.accepted(), slow.accepted()), (2, 2));
+
+        // Both are of this wake now.
+        assert!(wake(&mut actor, WakeKind::Unanswered).await.is_empty());
+        settle().await;
+        assert_eq!((died.accepted(), slow.accepted()), (2, 2));
+
+        // The network changed, a retry, a long sleep: each is dialed again whenever it was dialed.
+        let mut all = vec![died.url.clone(), slow.url.clone()];
+        all.sort();
+        assert_eq!(wake(&mut actor, WakeKind::Reconnect).await, all);
+        died.wait_accepted(3).await;
+        slow.wait_accepted(3).await;
+
+        // Also one dialed after that wake was noted and before it reached this actor.
+        assert!(
+            actor
+                .active_relays
+                .values()
+                .all(|handle| handle.dialed.since_last_wake())
+        );
+        assert_eq!(actor.wake_active_relays(WakeKind::Reconnect).await, all);
+        died.wait_accepted(4).await;
+        slow.wait_accepted(4).await;
+        Ok(())
+    }
+
+    /// ember: without a wake noted there is nothing to tell old from new by: all are dialed again.
+    #[tokio::test]
+    #[traced_test]
+    async fn unanswered_without_wake_reconnects_all() -> Result {
+        let relay = GatedRelay::start(FORWARD).await?;
+        let (mut actor, _rx) = relay_actor_to(&[&relay]);
+        wait_connected(&actor, &relay).await;
+        assert_eq!(
+            wake(&mut actor, WakeKind::Unanswered).await,
+            vec![relay.url.clone()]
+        );
+        relay.wait_accepted(2).await;
+        Ok(())
+    }
+
+    /// ember: the relay was found dead and its dial begun before the wake reached this actor. The wake begins the dial
+    /// anew (one of before the sleep may be stuck), and from then on it is this wake's: an unanswered link leaves it.
+    #[tokio::test]
+    #[traced_test]
+    async fn unanswered_wake_spares_dial_begun_before_wake_arrived() -> Result {
+        let relay = GatedRelay::start(HOLD).await?;
+        let (mut actor, _rx) = relay_actor_to(&[&relay]);
+        relay.wait_accepted(1).await;
+
+        wake(&mut actor, WakeKind::Check).await;
+        relay.wait_accepted(2).await;
+
+        assert!(wake(&mut actor, WakeKind::Unanswered).await.is_empty());
+        settle().await;
+        assert_eq!(relay.accepted(), 2, "the dial on its way was begun again");
+
+        // A wake that asks for all does begin it again.
+        relay.set(FORWARD);
+        assert_eq!(
+            wake(&mut actor, WakeKind::Reconnect).await,
+            vec![relay.url.clone()]
+        );
+        relay.wait_accepted(3).await;
+        wait_connected(&actor, &relay).await;
+        Ok(())
+    }
+
+    /// ember: a dial begun before a wake only noted (`Endpoint::note_wake`) may be from before the sleep: it is begun
+    /// again. One begun after the note is not.
+    #[tokio::test]
+    #[traced_test]
+    async fn noted_wake_tells_dials_apart() -> Result {
+        let relay = GatedRelay::start(HOLD).await?;
+        let (mut actor, _rx) = relay_actor_to(&[&relay]);
+        relay.wait_accepted(1).await;
+        actor.config.wakes.note();
+        settle().await;
+        assert_eq!(relay.accepted(), 1, "a note alone does nothing");
+
+        assert_eq!(
+            wake(&mut actor, WakeKind::Unanswered).await,
+            vec![relay.url.clone()]
+        );
+        relay.wait_accepted(2).await;
+        assert!(wake(&mut actor, WakeKind::Unanswered).await.is_empty());
+        settle().await;
+        assert_eq!(relay.accepted(), 2);
+        Ok(())
+    }
+
+    /// ember: a relay whose dial of this wake failed has no connection to spare: its backoff ends at once.
+    #[tokio::test]
+    #[traced_test]
+    async fn unanswered_wake_ends_backoff() -> Result {
+        let relay = GatedRelay::start(DROP).await?;
+        let (mut actor, _rx) = relay_actor_to(&[&relay]);
+        relay.wait_accepted(1).await;
+        wake(&mut actor, WakeKind::Check).await;
+        relay.wait_accepted(2).await;
+        // Until the backoff is over a second, long enough to be told from a dial made at once.
+        relay.wait_accepted(10).await;
+        settle().await;
+        let failed = relay.accepted();
+        relay.set(FORWARD);
+        assert_eq!(
+            wake(&mut actor, WakeKind::Unanswered).await,
+            vec![relay.url.clone()]
+        );
+        tokio::time::timeout(Duration::from_millis(500), relay.wait_accepted(failed + 1))
+            .await
+            .std_context("dialed at once")?;
+        wait_connected(&actor, &relay).await;
+        Ok(())
     }
 }

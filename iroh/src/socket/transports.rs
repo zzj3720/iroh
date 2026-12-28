@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fmt,
     io::{self, IoSliceMut},
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
@@ -39,7 +40,7 @@ pub(crate) use self::ip::Config as IpConfig;
 #[cfg(not(wasm_browser))]
 use self::ip::{IpNetworkChangeSender, IpTransports, IpTransportsSender};
 pub(crate) use self::relay::{
-    HomeRelayWatch, RelayActorConfig, RelayConnectionState, RelayTransport,
+    HomeRelayWatch, RelayActorConfig, RelayConnectionState, RelayTransport, WakeCount, WakeKind,
 };
 
 /// How many times all transports may error on `poll_recv` before we give up.
@@ -731,8 +732,13 @@ impl NetworkChangeSender {
 
     /// ember: wakes every relay transport after process suspension / foreground transition
     /// (`Endpoint::wake`), including all single-relay transports under `home_on_every_relay`.
-    pub(crate) async fn wake_relays(&self, reconnect: bool) {
-        n0_future::join_all(self.relay.iter().map(|relay| relay.wake(reconnect))).await;
+    /// Returns the relays reconnected.
+    pub(crate) async fn wake_relays(&self, kind: WakeKind) -> BTreeSet<RelayUrl> {
+        n0_future::join_all(self.relay.iter().map(|relay| relay.wake(kind)))
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// ember: rebinds IP transports only, without sending `MaybeCloseRelaysOnRebind` to relays.
